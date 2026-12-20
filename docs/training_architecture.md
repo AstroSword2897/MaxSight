@@ -31,7 +31,8 @@ Every run started by `scripts/ops/train_maxsight.py` or `ml/training/sagemaker_e
 ## Validation and metrics
 
 - **`ml/training/validation.py`:** Validation step: run model on val data, compute metrics (e.g. loss, mAP).
-- **`ml/training/metrics.py`:** Metric aggregation (precision, recall, mAP, etc.).
+- **`ml/training/metrics.py`:** Metric aggregation (precision, recall, mAP, etc.). AP is the all-point interpolated average precision (PASCAL VOC 2010 onwards), matched separately at each IoU threshold. mAP averages only the classes that have ground truth, and is NaN (unknown) when no image has any. `DetectionMetrics.summary()` gives the values used by validation and by `scripts/ops/run_checkpoint_inference.py`: `map` (mAP@0.5, used to choose the best checkpoint), `map_50`, `map_75`, precision, recall and F1. Every validation image counts, including images with no detections and images with no objects.
+- **Limit:** validation scores only detections with confidence ≥ 0.3 (`VALIDATION_CONFIDENCE_THRESHOLD` in `train_loop.py`). This caps recall, so the mAP is lower than a COCO-protocol value and should not be compared with published benchmarks.
 - **`ml/training/evaluation.py`:** Evaluation reports (e.g. lighting-aware or condition-specific metrics).
 - **`ml/training/scene_metrics.py`:** Scene-level or retrieval-related metrics if used.
 

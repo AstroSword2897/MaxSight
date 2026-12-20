@@ -62,6 +62,13 @@ except ImportError:
 # Setup logging.
 logger = logging.getLogger(__name__)
 
+# Detections below this confidence are not scored during validation. It caps recall, so validation mAP is
+# lower than a full-curve (COCO protocol) value and is not comparable with published benchmarks.
+VALIDATION_CONFIDENCE_THRESHOLD = 0.3
+DETECTION_SUMMARY_KEYS = (
+    "map", "map_50", "map_75", "precision", "recall", "f1", "num_classes_evaluated",
+)
+
 
 def set_seed(seed: int = 42) -> None:
     """Set random seeds for reproducibility."""
@@ -937,6 +944,28 @@ class ProductionTrainLoop:
             'skipped_batches': skipped_batches,
         }
     
+    def _record_detections(
+        self, batch_detections: List[List[Dict[str, Any]]], targets: Dict[str, Any], batch_size: int
+    ) -> None:
+        """Add every image of one validation batch to the detection metrics.
+
+        Images with no detections still count (their objects are misses), and so do images without
+        objects (their detections are false positives). ``num_objects`` marks where padding starts.
+        """
+        if len(batch_detections) != batch_size:
+            raise ValueError(
+                f"get_detections returned {len(batch_detections)} images for a batch of {batch_size}"
+            )
+        counts = targets.get('num_objects')
+        for b in range(batch_size):
+            gt_boxes = targets['boxes'][b]
+            num_objects = int(counts[b].item()) if counts is not None else int(gt_boxes.shape[0])
+            self.detection_metrics.record_image(
+                batch_detections[b],
+                gt_boxes[:num_objects].to(self.device),
+                targets['labels'][b][:num_objects].to(self.device),
+            )
+
     def validate(self, epoch: int, use_ema: bool = True) -> Dict[str, float]:
         """Validate model with DetectionMetrics integration."""
         self.model.eval()
@@ -950,6 +979,7 @@ class ProductionTrainLoop:
         # Reset metrics.
         self.detection_metrics.reset()
         self.assistive_eval.reset()
+        metric_failures = 0
         
         with torch.no_grad():
             if self.val_loader is None:
@@ -989,68 +1019,22 @@ class ProductionTrainLoop:
                     except Exception:
                         pass
                     
-                    # Update DetectionMetrics using post-processed detections. Optimized: Process batch detections once instead of per-image.
+                    # Every image counts toward the detection metrics, including images where nothing was
+                    # detected (their objects are misses) and images without objects (false positives).
                     if 'boxes' in outputs and 'classifications' in outputs and 'boxes' in targets:
                         try:
-                            batch_size = images.shape[0]
-                            
-                            # Process entire batch at once (get_detections handles batches efficiently)
                             batch_detections = self.model.get_detections(
                                 outputs,
-                                confidence_threshold=0.3
+                                confidence_threshold=VALIDATION_CONFIDENCE_THRESHOLD,
                             )
-                            
-                            # Process each image's detections from batch results.
-                            for b in range(batch_size):
-                                gt_boxes_b = targets['boxes'][b]
-                                gt_labels_b = targets['labels'][b]
-                                num_objects = int(targets.get('num_objects', torch.tensor([gt_boxes_b.shape[0]]))[b].item())
-                                
-                                if num_objects == 0:
-                                    continue
-                                
-                                # Extract valid ground truth boxes (only actual objects, not padding)
-                                gt_boxes_valid = gt_boxes_b[:num_objects].to(self.device)
-                                gt_labels_valid = gt_labels_b[:num_objects].to(self.device)
-                                
-                                if len(gt_boxes_valid) == 0:
-                                    continue
-                                
-                                # Extract detections for the current image from batch results.
-                                if batch_detections and len(batch_detections) > b and len(batch_detections[b]) > 0:
-                                    detections_list = batch_detections[b]
-                                    
-                                    # Extract predictions from detection dict format.
-                                    pred_boxes_list = []
-                                    pred_labels_list = []
-                                    pred_scores_list = []
-                                    
-                                    for det in detections_list:
-                                        if 'box' in det:
-                                            box = det['box']
-                                            if isinstance(box, (list, tuple)) and len(box) == 4:
-                                                pred_boxes_list.append(box)
-                                                pred_labels_list.append(det.get('class', det.get('class_id', 0)))
-                                                pred_scores_list.append(det.get('confidence', 0.5))
-                                    
-                                    if pred_boxes_list:
-                                        pred_boxes = torch.tensor(pred_boxes_list, device=self.device, dtype=torch.float32)
-                                        pred_labels = torch.tensor(pred_labels_list, device=self.device, dtype=torch.long)
-                                        pred_scores = torch.tensor(pred_scores_list, device=self.device, dtype=torch.float32)
-                                        
-                                        # Update metrics with post-processed predictions.
-                                        if gt_boxes_valid.dim() == 2 and gt_boxes_valid.shape[1] == 4:
-                                            self.detection_metrics.update(
-                                                pred_boxes=pred_boxes,
-                                                pred_labels=pred_labels,
-                                                pred_scores=pred_scores,
-                                                gt_boxes=gt_boxes_valid,
-                                                gt_labels=gt_labels_valid,
-                                                iou_threshold=0.5
-                                            )
+                            self._record_detections(batch_detections, targets, images.shape[0])
                         except Exception as e:
-                            self.logger.debug(f"Detection metrics update skipped for batch {batch_idx}: {e}")
-                            continue
+                            metric_failures += 1
+                            self.logger.error(
+                                "Detection metrics failed for validation batch %d; mAP leaves it out: %s",
+                                batch_idx,
+                                e,
+                            )
                 except Exception as e:
                     self.logger.error(f"Validation failed at batch {batch_idx}: {e}")
                     continue
@@ -1073,34 +1057,20 @@ class ProductionTrainLoop:
                 )
                 avg_loss = float('inf')
         
-        # Compute mAP and other metrics.
+        # Compute mAP and other metrics. A value that cannot be computed is unknown (NaN), never 0.
         try:
-            map_results = self.detection_metrics.compute_map(iou_threshold=0.5)
-            map_50 = map_results.get('mAP@0.5', map_results.get('mAP', 0.0))
-            map_75 = map_results.get('mAP@0.75', 0.0)
-            overall_map = map_results.get('mAP', 0.0)
-            
-            precision = self.detection_metrics.compute_precision()
-            recall = self.detection_metrics.compute_recall()
-            f1 = self.detection_metrics.compute_f1()
+            detection = self.detection_metrics.summary()
         except Exception as e:
-            self.logger.warning(f"Failed to compute metrics: {e}")
-            map_50 = 0.0
-            map_75 = 0.0
-            overall_map = 0.0
-            precision = 0.0
-            recall = 0.0
-            f1 = 0.0
-        
+            self.logger.error("Failed to compute detection metrics; reporting them as unknown: %s", e)
+            detection = dict.fromkeys(DETECTION_SUMMARY_KEYS, float('nan'))
+        if math.isnan(detection['map']):
+            self.logger.warning("Validation mAP is unknown (NaN): no ground-truth objects were recorded")
+
         assistive = self.assistive_eval.compute()
         return {
             'loss': avg_loss,
-            'map': overall_map,
-            'map_50': map_50,
-            'map_75': map_75,
-            'precision': precision,
-            'recall': recall,
-            'f1': f1,
+            **{key: detection[key] for key in DETECTION_SUMMARY_KEYS},
+            'metric_failures': float(metric_failures),
             'assistive_hazard_recall_proxy': assistive['hazard_recall_proxy'],
             'assistive_false_alert_rate_proxy': assistive['false_alert_rate_proxy'],
             'assistive_urgency_level_accuracy': assistive['urgency_level_accuracy'],

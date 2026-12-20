@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
 import uuid
@@ -190,7 +191,10 @@ class RunTracker:
     # ── Summary helpers ───────────────────────────────────────────────────────
 
     def best_metric(self, name: str, mode: str = "min") -> float | None:
-        vals = [e["value"] for e in self.record.metrics if e["name"] == name]
+        """Best recorded value; NaN (unknown, e.g. mAP without ground truth) never counts."""
+        vals = [
+            e["value"] for e in self.record.metrics if e["name"] == name and not math.isnan(e["value"])
+        ]
         if not vals:
             return None
         return min(vals) if mode == "min" else max(vals)

@@ -192,78 +192,27 @@ def run_inference_for_checkpoint(
                 n_det = len(batch_detections[b]) if b < len(batch_detections) else 0
                 detections_per_image.append(n_det)
 
+                # Every image counts: no detections means its objects are misses, no objects means its
+                # detections are false positives. num_objects marks where padding starts.
                 gt_boxes_b = targets["boxes"][b]
-                gt_labels_b = targets["labels"][b]
-                num_objects = int(targets.get("num_objects", torch.tensor([10]))[b].item())
-                if num_objects == 0:
-                    continue
-                gt_boxes_valid = gt_boxes_b[:num_objects].to(device)
-                gt_labels_valid = gt_labels_b[:num_objects].to(device)
-                if gt_boxes_valid.numel() == 0:
-                    continue
-                if remap_pred_class is not None:
-                    gt_labels_valid = torch.zeros_like(
-                        gt_labels_valid, device=device, dtype=gt_labels_valid.dtype
-                    )
+                counts = targets.get("num_objects")
+                num_objects = int(counts[b].item()) if counts is not None else int(gt_boxes_b.shape[0])
+                gt_labels_valid = targets["labels"][b][:num_objects].to(device)
+                # Single-class mode: the metrics have one class (index 0), so both sides map to 0.
+                single_class = remap_pred_class is not None
+                if single_class:
+                    gt_labels_valid = torch.zeros_like(gt_labels_valid)
+                detection_metrics.record_image(
+                    batch_detections[b] if b < len(batch_detections) else [],
+                    gt_boxes_b[:num_objects].to(device),
+                    gt_labels_valid,
+                    pred_label_override=0 if single_class else None,
+                )
 
-                has_pred = b < len(batch_detections) and batch_detections[b]
-                if has_pred:
-                    pred_boxes_list = []
-                    pred_labels_list = []
-                    pred_scores_list = []
-                    for det in batch_detections[b]:
-                        box = det.get("box")
-                        if isinstance(box, (list, tuple)) and len(box) == 4:
-                            pred_boxes_list.append(box)
-                            raw_class = det.get("class", det.get("class_id", 0))
-                            pred_labels_list.append(
-                                remap_pred_class if remap_pred_class is not None else raw_class
-                            )
-                            pred_scores_list.append(det.get("confidence", 0.5))
-                    if pred_boxes_list:
-                        pred_boxes = torch.tensor(
-                            pred_boxes_list, device=device, dtype=torch.float32
-                        )
-                        pred_labels = torch.tensor(
-                            pred_labels_list, device=device, dtype=torch.long
-                        )
-                        pred_scores = torch.tensor(
-                            pred_scores_list, device=device, dtype=torch.float32
-                        )
-                        detection_metrics.update(
-                            pred_boxes=pred_boxes,
-                            pred_labels=pred_labels,
-                            pred_scores=pred_scores,
-                            gt_boxes=gt_boxes_valid,
-                            gt_labels=gt_labels_valid,
-                            iou_threshold=0.5,
-                        )
-                    else:
-                        detection_metrics.update(
-                            pred_boxes=torch.empty(0, 4, device=device, dtype=torch.float32),
-                            pred_labels=torch.empty(0, device=device, dtype=torch.long),
-                            pred_scores=torch.empty(0, device=device, dtype=torch.float32),
-                            gt_boxes=gt_boxes_valid,
-                            gt_labels=gt_labels_valid,
-                            iou_threshold=0.5,
-                        )
-                else:
-                    detection_metrics.update(
-                        pred_boxes=torch.empty(0, 4, device=device, dtype=torch.float32),
-                        pred_labels=torch.empty(0, device=device, dtype=torch.long),
-                        pred_scores=torch.empty(0, device=device, dtype=torch.float32),
-                        gt_boxes=gt_boxes_valid,
-                        gt_labels=gt_labels_valid,
-                        iou_threshold=0.5,
-                    )
-
-    map_results = detection_metrics.compute_map(iou_threshold=0.5)
-    map_50 = map_results.get("mAP@0.5", map_results.get("mAP", 0.0))
-    map_75 = map_results.get("mAP@0.75", 0.0)
-    overall_map = map_results.get("mAP", 0.0)
-    precision = detection_metrics.compute_precision()
-    recall = detection_metrics.compute_recall()
-    f1 = detection_metrics.compute_f1()
+    # mAP values are NaN (unknown) when no image had ground-truth objects.
+    summary = detection_metrics.summary()
+    overall_map, map_50, map_75 = summary["map"], summary["map_50"], summary["map_75"]
+    precision, recall, f1 = summary["precision"], summary["recall"], summary["f1"]
 
     lat_arr = latencies_ms
     mean_latency_ms = sum(lat_arr) / len(lat_arr) if lat_arr else 0.0

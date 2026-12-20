@@ -1,17 +1,42 @@
+"""Detection metrics: precision, recall and mean average precision (mAP).
+
+AP is the all-point interpolated average precision (PASCAL VOC 2010 onwards): predictions of one class are
+ranked by score, and AP is the area under the precision envelope from recall 0 to the highest recall
+reached. mAP is the mean AP over the classes that have at least one ground-truth object; a class with no
+ground truth has no defined AP and is left out. With no ground truth at all, mAP is NaN (unknown), never 0.
+
+Matching is greedy per class in descending score order: each prediction takes the unmatched ground-truth
+box of its class with the highest IoU, and is a true positive when that IoU reaches the threshold. Matching
+is repeated for every IoU threshold, so AP at 0.75 is not derived from the 0.5 matches.
+
+Boxes are normalised ``[cx, cy, w, h]``, as produced by the dataset and by ``MaxSightCNN.get_detections``.
+"""
+
 from collections import defaultdict
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 import torch
 
+PRIMARY_IOU = 0.5
+STRICT_IOU = 0.75
+COCO_IOU_THRESHOLDS = tuple(round(float(t), 2) for t in np.arange(0.5, 1.0, 0.05))
+SIZE_NAMES = ("small", "medium", "large")
+SMALL_MAX_PIXELS = 32 * 32
+MEDIUM_MAX_PIXELS = 96 * 96
 
-@dataclass
-class DetectionPrediction:
-    score: float
-    iou: float
-    matched_gt_idx: int | None
-    area: float
+
+@dataclass(frozen=True)
+class _ImageRecord:
+    """One image's predictions and ground truth, kept so matching can be redone at any IoU threshold."""
+
+    pred_boxes: torch.Tensor
+    pred_labels: torch.Tensor
+    pred_scores: torch.Tensor
+    gt_boxes: torch.Tensor
+    gt_labels: torch.Tensor
 
 
 def compute_iou_matrix(pred_boxes: torch.Tensor, gt_boxes: torch.Tensor) -> torch.Tensor:
@@ -45,6 +70,89 @@ def compute_iou_matrix(pred_boxes: torch.Tensor, gt_boxes: torch.Tensor) -> torc
     return inter_area / (union_area + 1e-8)
 
 
+def match_predictions(
+    pred_boxes: torch.Tensor,
+    pred_labels: torch.Tensor,
+    pred_scores: torch.Tensor,
+    gt_boxes: torch.Tensor,
+    gt_labels: torch.Tensor,
+    iou_threshold: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Greedy per-class matching for one image.
+
+    Returns ``(pred_is_tp [P], gt_matched [G])``. Predictions are visited in descending score order (ties
+    keep their input order); each takes the unmatched same-class ground truth with the highest IoU.
+    """
+    pred_is_tp = torch.zeros(pred_boxes.shape[0], dtype=torch.bool)
+    gt_matched = torch.zeros(gt_boxes.shape[0], dtype=torch.bool)
+    if pred_boxes.shape[0] == 0 or gt_boxes.shape[0] == 0:
+        return pred_is_tp, gt_matched
+
+    iou = compute_iou_matrix(pred_boxes.cpu(), gt_boxes.cpu())
+    gt_classes = gt_labels.cpu().long()
+    pred_classes = pred_labels.cpu().long()
+    order = torch.sort(pred_scores.cpu(), descending=True, stable=True).indices
+    for pred_idx in order.tolist():
+        candidates = (gt_classes == pred_classes[pred_idx]) & ~gt_matched
+        if not candidates.any():
+            continue
+        candidate_ious = torch.where(
+            candidates, iou[pred_idx], torch.full_like(iou[pred_idx], -1.0)
+        )
+        best_gt = int(torch.argmax(candidate_ious).item())
+        if float(candidate_ious[best_gt].item()) >= iou_threshold:
+            pred_is_tp[pred_idx] = True
+            gt_matched[best_gt] = True
+    return pred_is_tp, gt_matched
+
+
+def interpolated_average_precision(is_tp: np.ndarray, total_gt: int) -> float:
+    """All-point interpolated AP for predictions already sorted by descending score."""
+    if total_gt <= 0:
+        return float("nan")
+    if is_tp.size == 0:
+        return 0.0
+    tp_cumsum = np.cumsum(is_tp, dtype=np.float64)
+    fp_cumsum = np.cumsum(~is_tp, dtype=np.float64)
+    recall = np.concatenate(([0.0], tp_cumsum / total_gt, [1.0]))
+    precision = np.concatenate(([0.0], tp_cumsum / (tp_cumsum + fp_cumsum), [0.0]))
+    envelope = np.maximum.accumulate(precision[::-1])[::-1]
+    steps = np.where(recall[1:] != recall[:-1])[0]
+    return float(np.sum((recall[steps + 1] - recall[steps]) * envelope[steps + 1]))
+
+
+def detections_to_tensors(
+    detections: Sequence[Mapping[str, Any]],
+    device: torch.device,
+    pred_label_override: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Convert ``get_detections`` dicts to ``(boxes [N, 4], labels [N], scores [N])``.
+
+    Every detection must carry ``box`` (4 numbers), ``class`` and ``confidence``. A missing key raises
+    ``KeyError`` instead of defaulting to class 0 or confidence 0.5.
+    """
+    boxes, labels, scores = [], [], []
+    for detection in detections:
+        box = detection["box"]
+        if len(box) != 4:
+            raise ValueError(f"Detection box must have 4 values (cx, cy, w, h), got {box!r}")
+        boxes.append([float(v) for v in box])
+        labels.append(
+            int(detection["class"]) if pred_label_override is None else pred_label_override
+        )
+        scores.append(float(detection["confidence"]))
+    return (
+        torch.tensor(boxes, dtype=torch.float32, device=device).reshape(-1, 4),
+        torch.tensor(labels, dtype=torch.long, device=device),
+        torch.tensor(scores, dtype=torch.float32, device=device),
+    )
+
+
+def _mean_defined(values: Iterable[float]) -> float:
+    defined = [v for v in values if not np.isnan(v)]
+    return float(np.mean(defined)) if defined else float("nan")
+
+
 class DetectionMetrics:
     """Accumulates per-class and per-condition detection TP/FP/FN for mAP and precision/recall."""
 
@@ -56,16 +164,19 @@ class DetectionMetrics:
         image_size: tuple[int, int] = (640, 640),
         store_predictions: bool = True,
     ):
-        """Initialize counters and optional prediction storage."""
+        """Initialize counters and optional prediction storage.
+
+        ``store_predictions`` keeps every image's predictions and ground truth; AP and mAP need them.
+        """
         self.num_classes = num_classes
-        self.iou_thresholds = iou_thresholds or [0.5]
+        self.iou_thresholds = list(iou_thresholds or [PRIMARY_IOU])
         self.device = device or torch.device("cpu")
         self.image_size = image_size
         self.store_predictions = store_predictions
         self.reset()
 
     def reset(self, device: torch.device | None = None) -> None:
-        """Reset all TP/FP/FN counters and optional prediction lists."""
+        """Reset all TP/FP/FN counters and stored images."""
         if device:
             self.device = device
         self.class_tp = torch.zeros(self.num_classes, dtype=torch.long, device=self.device)
@@ -73,25 +184,22 @@ class DetectionMetrics:
         self.class_fn = torch.zeros(self.num_classes, dtype=torch.long, device=self.device)
         self.class_gt_counts = torch.zeros(self.num_classes, dtype=torch.long, device=self.device)
 
-        self.class_predictions: dict[int, list[DetectionPrediction]] = defaultdict(list)
+        self._images: list[_ImageRecord] = []
+        self._matches: dict[float, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         self.condition_metrics = defaultdict(lambda: {"tp": 0, "fp": 0, "fn": 0})
-        self.size_metrics = {
-            "small": {"tp": 0, "fp": 0, "fn": 0},
-            "medium": {"tp": 0, "fp": 0, "fn": 0},
-            "large": {"tp": 0, "fp": 0, "fn": 0},
-        }
+        self.size_metrics = {name: {"tp": 0, "fp": 0, "fn": 0} for name in SIZE_NAMES}
         self.inference_times: list[float] = []
 
-    def _get_size_category(self, box: torch.Tensor) -> str:
-        """Return 'small', 'medium', or 'large' from normalized box area."""
-        normalized_area = box[2] * box[3]
-        pixel_area = normalized_area * (self.image_size[0] * self.image_size[1])
-        if pixel_area < 32 * 32:
-            return "small"
-        elif pixel_area < 96 * 96:
-            return "medium"
-        else:
-            return "large"
+    def _size_names(self, boxes: torch.Tensor) -> list[str]:
+        """'small', 'medium' or 'large' per box, from its normalised area in pixels."""
+        areas = boxes[:, 2] * boxes[:, 3] * (self.image_size[0] * self.image_size[1])
+        return [
+            "small" if a < SMALL_MAX_PIXELS else "medium" if a < MEDIUM_MAX_PIXELS else "large"
+            for a in areas.tolist()
+        ]
+
+    def _valid(self, labels: torch.Tensor) -> torch.Tensor:
+        return (labels >= 0) & (labels < self.num_classes)
 
     def update(
         self,
@@ -101,166 +209,89 @@ class DetectionMetrics:
         gt_boxes: torch.Tensor,
         gt_labels: torch.Tensor,
         condition: str | None = None,
-        iou_threshold: float = 0.5,
+        iou_threshold: float = PRIMARY_IOU,
         lighting: str | None = None,
     ) -> None:
-        """Update TP/FP/FN from one batch of predictions and ground truth."""
+        """Add one image. An image with no predictions or no ground truth still counts.
+
+        Precision, recall and the per-condition and per-size counts use ``iou_threshold``; AP is matched
+        again at each threshold it is asked for.
+        """
         if condition is None and lighting is not None:
             condition = lighting
+        pred_boxes = pred_boxes.to(self.device).reshape(-1, 4)
+        gt_boxes = gt_boxes.to(self.device).reshape(-1, 4)
+        pred_labels = pred_labels.to(self.device).long().reshape(-1)
+        pred_scores = pred_scores.to(self.device).float().reshape(-1)
+        gt_labels = gt_labels.to(self.device).long().reshape(-1)
+        if not (pred_boxes.shape[0] == pred_labels.shape[0] == pred_scores.shape[0]):
+            raise ValueError("pred_boxes, pred_labels and pred_scores must have the same length")
+        if gt_boxes.shape[0] != gt_labels.shape[0]:
+            raise ValueError("gt_boxes and gt_labels must have the same length")
 
-        pred_boxes = pred_boxes.to(self.device)
-        pred_labels = pred_labels.to(self.device)
-        pred_scores = pred_scores.to(self.device)
-        gt_boxes = gt_boxes.to(self.device)
-        gt_labels = gt_labels.to(self.device)
-
-        for label in gt_labels:
-            class_idx = int(label.item())
-            if 0 <= class_idx < self.num_classes:
-                self.class_gt_counts[class_idx] += 1
-
-        if len(pred_boxes) == 0:
-            self._handle_no_predictions(gt_boxes, gt_labels, condition)
-            return
-        if len(gt_boxes) == 0:
-            self._handle_no_ground_truth(pred_boxes, pred_labels, pred_scores, condition)
-            return
-
-        # Vectorized matching: compute IoU matrix and match efficiently.
-        iou_matrix = compute_iou_matrix(pred_boxes, gt_boxes)  # [N_pred, M_gt].
-        pred_classes = pred_labels.long()
-        gt_classes = gt_labels.long()
-
-        # Filter valid classes.
-        valid_pred_mask = (pred_classes >= 0) & (pred_classes < self.num_classes)
-        valid_gt_mask = (gt_classes >= 0) & (gt_classes < self.num_classes)
-
-        if not valid_pred_mask.any() or not valid_gt_mask.any():
-            return
-
-        # Sort predictions by score (descending)
-        sorted_indices = torch.argsort(pred_scores, descending=True)
-        matched_gt = torch.zeros(len(gt_boxes), dtype=torch.bool, device=self.device)
-
-        # Vectorized size category computation.
-        pred_areas = pred_boxes[:, 2] * pred_boxes[:, 3] * (self.image_size[0] * self.image_size[1])
-        gt_areas = gt_boxes[:, 2] * gt_boxes[:, 3] * (self.image_size[0] * self.image_size[1])
-
-        def get_size_category_vectorized(areas: torch.Tensor) -> torch.Tensor:
-            """Vectorized size category: 0=small, 1=medium, 2=large."""
-            small = areas < (32 * 32)
-            medium = (areas >= (32 * 32)) & (areas < (96 * 96))
-            large = areas >= (96 * 96)
-            return torch.where(small, 0, torch.where(medium, 1, 2))
-
-        pred_size_cats = get_size_category_vectorized(pred_areas)
-        gt_size_cats = get_size_category_vectorized(gt_areas)
-
-        # Match predictions to GT (vectorized where possible)
-        for idx in sorted_indices:
-            pred_idx = int(idx.item())
-            if not valid_pred_mask[pred_idx]:
-                continue
-
-            pred_class = int(pred_classes[pred_idx].item())
-            pred_score = float(pred_scores[pred_idx].item())
-            pred_box = pred_boxes[pred_idx]
-
-            # Find best matching GT of same class.
-            class_match = (gt_classes == pred_class) & valid_gt_mask & (~matched_gt)
-            if not class_match.any():
-                # FP: no matching GT.
-                self.class_fp[pred_class] += 1
-                if condition:
-                    self.condition_metrics[condition]["fp"] += 1
-                size_cat_idx = int(pred_size_cats[pred_idx].item())
-                size_cat = ["small", "medium", "large"][size_cat_idx]
-                self.size_metrics[size_cat]["fp"] += 1
-                if self.store_predictions:
-                    self.class_predictions[pred_class].append(
-                        DetectionPrediction(
-                            pred_score, 0.0, None, float(pred_areas[pred_idx].item())
-                        )
-                    )
-                continue
-
-            # Get IoU with matching GTs.
-            matching_ious = iou_matrix[pred_idx, class_match]
-            best_match_idx = torch.argmax(matching_ious)
-            best_gt_idx = torch.where(class_match)[0][best_match_idx]
-            best_iou = float(matching_ious[best_match_idx].item())
-
-            is_tp = best_iou >= iou_threshold
-            if is_tp:
-                self.class_tp[pred_class] += 1
-                matched_gt[best_gt_idx] = True
-                if condition:
-                    self.condition_metrics[condition]["tp"] += 1
-                size_cat_idx = int(pred_size_cats[pred_idx].item())
-                size_cat = ["small", "medium", "large"][size_cat_idx]
-                self.size_metrics[size_cat]["tp"] += 1
-                if self.store_predictions:
-                    self.class_predictions[pred_class].append(
-                        DetectionPrediction(
-                            pred_score,
-                            best_iou,
-                            int(best_gt_idx.item()),
-                            float(pred_areas[pred_idx].item()),
-                        )
-                    )
-            else:
-                self.class_fp[pred_class] += 1
-                if condition:
-                    self.condition_metrics[condition]["fp"] += 1
-                size_cat_idx = int(pred_size_cats[pred_idx].item())
-                size_cat = ["small", "medium", "large"][size_cat_idx]
-                self.size_metrics[size_cat]["fp"] += 1
-                if self.store_predictions:
-                    self.class_predictions[pred_class].append(
-                        DetectionPrediction(
-                            pred_score, best_iou, None, float(pred_areas[pred_idx].item())
-                        )
-                    )
-
-        # Count unmatched GTs (FN)
-        unmatched_gt_mask = ~matched_gt & valid_gt_mask
-        if unmatched_gt_mask.any():
-            unmatched_classes = gt_classes[unmatched_gt_mask]
-            unmatched_sizes = gt_size_cats[unmatched_gt_mask]
-            for gt_class, size_cat_idx in zip(unmatched_classes, unmatched_sizes):
-                gt_class_int = int(gt_class.item())
-                if 0 <= gt_class_int < self.num_classes:
-                    self.class_fn[gt_class_int] += 1
-                    if condition:
-                        self.condition_metrics[condition]["fn"] += 1
-                    size_cat = ["small", "medium", "large"][int(size_cat_idx.item())]
-                    self.size_metrics[size_cat]["fn"] += 1
-
-    def _handle_no_predictions(self, gt_boxes, gt_labels, condition) -> None:
-        """Count all ground-truth boxes as false negatives when there are no predictions."""
-        for gt_label, gt_box in zip(gt_labels, gt_boxes):
-            class_idx = int(gt_label.item())
-            if 0 <= class_idx < self.num_classes:
-                self.class_fn[class_idx] += 1
-                if condition:
-                    self.condition_metrics[condition]["fn"] += 1
-                size_cat = self._get_size_category(gt_box)
-                self.size_metrics[size_cat]["fn"] += 1
-
-    def _handle_no_ground_truth(self, pred_boxes, pred_labels, pred_scores, condition) -> None:
-        """Count all predictions as false positives when there is no ground truth."""
-        for pred_label, pred_score, pred_box in zip(pred_labels, pred_scores, pred_boxes):
-            class_idx = int(pred_label.item())
-            if 0 <= class_idx < self.num_classes:
-                self.class_fp[class_idx] += 1
-                if condition:
-                    self.condition_metrics[condition]["fp"] += 1
-                box_area = (pred_box[2] * pred_box[3]).item()
-                self.class_predictions[class_idx].append(
-                    DetectionPrediction(pred_score, 0.0, None, box_area)
+        valid_gt = self._valid(gt_labels)
+        self.class_gt_counts += torch.bincount(gt_labels[valid_gt], minlength=self.num_classes)
+        if self.store_predictions:
+            self._images.append(
+                _ImageRecord(
+                    pred_boxes.cpu(),
+                    pred_labels.cpu(),
+                    pred_scores.cpu(),
+                    gt_boxes.cpu(),
+                    gt_labels.cpu(),
                 )
-                size_cat = self._get_size_category(pred_box)
-                self.size_metrics[size_cat]["fp"] += 1
+            )
+            self._matches.clear()
+
+        pred_is_tp, gt_matched = match_predictions(
+            pred_boxes, pred_labels, pred_scores, gt_boxes, gt_labels, iou_threshold
+        )
+        self._count_predictions(pred_boxes, pred_labels, pred_is_tp, condition)
+        self._count_misses(gt_boxes, gt_labels, gt_matched, condition)
+
+    def _count_predictions(self, boxes, labels, is_tp, condition) -> None:
+        valid = self._valid(labels).cpu()
+        rows = zip(
+            labels.cpu()[valid].tolist(),
+            is_tp[valid].tolist(),
+            self._size_names(boxes.cpu()[valid]),
+            strict=True,
+        )
+        for label, hit, size in rows:
+            outcome = "tp" if hit else "fp"
+            (self.class_tp if hit else self.class_fp)[label] += 1
+            self.size_metrics[size][outcome] += 1
+            if condition:
+                self.condition_metrics[condition][outcome] += 1
+
+    def _count_misses(self, boxes, labels, matched, condition) -> None:
+        missed = self._valid(labels).cpu() & ~matched
+        rows = zip(
+            labels.cpu()[missed].tolist(), self._size_names(boxes.cpu()[missed]), strict=True
+        )
+        for label, size in rows:
+            self.class_fn[label] += 1
+            self.size_metrics[size]["fn"] += 1
+            if condition:
+                self.condition_metrics[condition]["fn"] += 1
+
+    def record_image(
+        self,
+        detections: Sequence[Mapping[str, Any]],
+        gt_boxes: torch.Tensor,
+        gt_labels: torch.Tensor,
+        *,
+        pred_label_override: int | None = None,
+        condition: str | None = None,
+        iou_threshold: float = PRIMARY_IOU,
+    ) -> None:
+        """Add one image from ``get_detections`` output (see ``detections_to_tensors``)."""
+        pred_boxes, pred_labels, pred_scores = detections_to_tensors(
+            detections, self.device, pred_label_override
+        )
+        self.update(
+            pred_boxes, pred_labels, pred_scores, gt_boxes, gt_labels, condition, iou_threshold
+        )
 
     def compute_precision(self, class_idx: int | None = None) -> float:
         """Precision TP/(TP+FP) for one class or overall."""
@@ -287,101 +318,109 @@ class DetectionMetrics:
         precision, recall = self.compute_precision(class_idx), self.compute_recall(class_idx)
         return 2 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0.0
 
-    def compute_ap_vectorized(self, class_idx: int, iou_threshold: float = 0.5) -> float:
-        """Average precision for one class from stored predictions (precision-recall curve)."""
-        preds = self.class_predictions.get(class_idx, [])
-        if not preds:
-            return 0.0
-        scores = np.array([p.score for p in preds], dtype=np.float32)
-        ious = np.array([p.iou for p in preds], dtype=np.float32)
-        matched = np.array([p.matched_gt_idx is not None for p in preds], dtype=bool)
-
-        sort_idx = np.argsort(-scores)
-        ious, matched = ious[sort_idx], matched[sort_idx]
-        tp = (ious >= iou_threshold) & matched
-        fp = ~tp
-        tp_cumsum, fp_cumsum = np.cumsum(tp, dtype=np.float32), np.cumsum(fp, dtype=np.float32)
-
-        total_gt = self.class_gt_counts[class_idx].item()
-        if total_gt == 0:
-            return 0.0
-
-        recall = tp_cumsum / total_gt
-        precision = tp_cumsum / np.maximum(tp_cumsum + fp_cumsum, 1e-9)
-        precision = np.maximum.accumulate(precision[::-1])[::-1]
-
-        recall_unique, unique_idx = np.unique(recall, return_index=True)
-        precision_unique = precision[unique_idx]
-        return float(np.trapz(precision_unique, recall_unique))
-
-    def compute_map_vectorized(self, iou_threshold: float | None = None) -> dict[str, float]:
-        """Mean average precision over classes; optional per-threshold and per-class AP."""
-        thresholds = [iou_threshold] if iou_threshold else self.iou_thresholds
-        per_threshold = {
-            float(thresh): float(
-                np.mean(
-                    [self.compute_ap_vectorized(c, float(thresh)) for c in range(self.num_classes)]
-                )
+    def _matched_at(self, iou_threshold: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """``(labels, scores, is_tp)`` for every stored prediction, matched at ``iou_threshold``."""
+        if not self.store_predictions:
+            raise RuntimeError(
+                "AP and mAP need the stored predictions: create DetectionMetrics with store_predictions=True"
             )
-            for thresh in thresholds
-        }
+        key = round(float(iou_threshold), 6)
+        if key not in self._matches:
+            labels, scores, hits = [], [], []
+            for image in self._images:
+                is_tp, _ = match_predictions(
+                    image.pred_boxes,
+                    image.pred_labels,
+                    image.pred_scores,
+                    image.gt_boxes,
+                    image.gt_labels,
+                    key,
+                )
+                labels.append(image.pred_labels.numpy())
+                scores.append(image.pred_scores.numpy())
+                hits.append(is_tp.numpy())
+            self._matches[key] = (
+                np.concatenate(labels) if labels else np.zeros(0, dtype=np.int64),
+                np.concatenate(scores) if scores else np.zeros(0, dtype=np.float32),
+                np.concatenate(hits) if hits else np.zeros(0, dtype=bool),
+            )
+        return self._matches[key]
 
-        # Convert dict values to list for proper type inference.
-        threshold_values = list(per_threshold.values()) if per_threshold else []
-        mean_map = float(np.mean(threshold_values)) if threshold_values else 0.0
-        result = {
-            "mAP": mean_map,
-            "per_threshold": per_threshold,
-            "per_class": [
-                self.compute_ap_vectorized(c, float(thresholds[0])) for c in range(self.num_classes)
-            ],
+    def compute_ap_vectorized(self, class_idx: int, iou_threshold: float = PRIMARY_IOU) -> float:
+        """AP for one class at one IoU threshold; NaN when the class has no ground truth."""
+        labels, scores, hits = self._matched_at(iou_threshold)
+        mine = labels == class_idx
+        order = np.argsort(-scores[mine], kind="stable")
+        return interpolated_average_precision(
+            hits[mine][order], int(self.class_gt_counts[class_idx].item())
+        )
+
+    def _map_over(self, thresholds: Sequence[float]) -> dict[str, Any]:
+        per_threshold = {
+            round(float(t), 2): [
+                self.compute_ap_vectorized(c, float(t)) for c in range(self.num_classes)
+            ]
+            for t in thresholds
         }
-        if 0.5 in per_threshold:
-            result["mAP@0.5"] = per_threshold[0.5]
-        if 0.75 in per_threshold:
-            result["mAP@0.75"] = per_threshold[0.75]
+        means = {t: _mean_defined(aps) for t, aps in per_threshold.items()}
+        first = per_threshold[round(float(thresholds[0]), 2)]
+        result: dict[str, Any] = {
+            # Every threshold sees the same ground truth, so either all means are defined or none are.
+            "mAP": float(np.mean(list(means.values()))),
+            "per_threshold": means,
+            "per_class": first,
+            "num_classes_evaluated": int((self.class_gt_counts > 0).sum().item()),
+        }
+        for t, mean in means.items():
+            result[f"mAP@{t:g}"] = mean
         return result
+
+    def compute_map_vectorized(self, iou_threshold: float | None = None) -> dict[str, Any]:
+        """mAP over classes with ground truth, at ``iou_threshold`` or each configured threshold.
+
+        ``mAP`` is the mean over the thresholds; ``per_class`` holds AP at the first threshold (NaN for a
+        class with no ground truth); ``mAP@0.5`` and ``mAP@0.75`` appear when those thresholds are used.
+        """
+        thresholds = [iou_threshold] if iou_threshold is not None else self.iou_thresholds
+        return self._map_over(thresholds)
 
     def compute_coco_map(self) -> dict[str, Any]:
         """COCO-style mAP at 0.5, 0.75, and [0.5:0.95] with per-threshold and per-class AP."""
-        coco_thresholds = [round(t, 2) for t in np.arange(0.5, 1.0, 0.05)]
-        original_thresholds = self.iou_thresholds
-        self.iou_thresholds = coco_thresholds
-        map_results = self.compute_map_vectorized()
-        self.iou_thresholds = original_thresholds
+        result = self._map_over(COCO_IOU_THRESHOLDS)
         return {
-            "mAP@0.5": map_results.get("mAP@0.5", 0.0),
-            "mAP@0.75": map_results.get("mAP@0.75", 0.0),
-            "mAP@[0.5:0.95]": map_results["mAP"],
-            "per_threshold": map_results.get("per_threshold", {}),
-            "per_class": map_results.get("per_class", []),
+            "mAP@0.5": result["mAP@0.5"],
+            "mAP@0.75": result["mAP@0.75"],
+            "mAP@[0.5:0.95]": result["mAP"],
+            "per_threshold": result["per_threshold"],
+            "per_class": result["per_class"],
+            "num_classes_evaluated": result["num_classes_evaluated"],
+        }
+
+    def summary(self) -> dict[str, float]:
+        """Metrics reported by validation and the benchmark script.
+
+        ``map`` is mAP@0.5, the value used to choose the best checkpoint. mAP values are NaN when no image
+        had ground truth.
+        """
+        at_primary = self.compute_map_vectorized(PRIMARY_IOU)
+        at_strict = self.compute_map_vectorized(STRICT_IOU)
+        return {
+            "map": at_primary["mAP"],
+            "map_50": at_primary["mAP"],
+            "map_75": at_strict["mAP"],
+            "precision": self.compute_precision(),
+            "recall": self.compute_recall(),
+            "f1": self.compute_f1(),
+            "num_classes_evaluated": float(at_primary["num_classes_evaluated"]),
         }
 
     def get_metrics_by_condition(self) -> dict[str, dict[str, float]]:
         """Precision, recall, F1 per condition (e.g. lighting or impairment)."""
-        results = {}
-        for condition, counts in self.condition_metrics.items():
-            tp, fp, fn = counts["tp"], counts["fp"], counts["fn"]
-            precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0  # Return 0.0 instead of nan.
-            recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-            f1 = (
-                2 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0.0
-            )
-            results[condition] = {"precision": precision, "recall": recall, "f1": f1}
-        return results
+        return {condition: _prf(counts) for condition, counts in self.condition_metrics.items()}
 
     def get_metrics_by_size(self) -> dict[str, dict[str, float]]:
         """Precision, recall, F1 for small/medium/large object sizes."""
-        results = {}
-        for size_cat, counts in self.size_metrics.items():
-            tp, fp, fn = counts["tp"], counts["fp"], counts["fn"]
-            precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0  # Return 0.0 instead of nan.
-            recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-            f1 = (
-                2 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0.0
-            )
-            results[size_cat] = {"precision": precision, "recall": recall, "f1": f1}
-        return results
+        return {size: _prf(counts) for size, counts in self.size_metrics.items()}
 
     def record_inference_time(self, time_ms: float) -> None:
         """Append one inference latency sample (ms) for later stats."""
@@ -409,11 +448,11 @@ class DetectionMetrics:
         """Clear recorded inference times."""
         self.inference_times = []
 
-    def compute_ap(self, class_idx: int, iou_threshold: float = 0.5) -> float:
+    def compute_ap(self, class_idx: int, iou_threshold: float = PRIMARY_IOU) -> float:
         """Average precision for one class; delegates to compute_ap_vectorized."""
         return self.compute_ap_vectorized(class_idx, iou_threshold)
 
-    def compute_map(self, iou_threshold: float | None = None) -> dict[str, float]:
+    def compute_map(self, iou_threshold: float | None = None) -> dict[str, Any]:
         """Mean average precision; delegates to compute_map_vectorized."""
         return self.compute_map_vectorized(iou_threshold)
 
@@ -433,6 +472,14 @@ class DetectionMetrics:
         """Alias for get_metrics_by_condition (lighting/condition stratification)."""
         return self.get_metrics_by_condition()
 
-    def compute_map_coco(self) -> dict[str, float]:
+    def compute_map_coco(self) -> dict[str, Any]:
         """COCO-style mAP dict; delegates to compute_coco_map."""
         return self.compute_coco_map()
+
+
+def _prf(counts: Mapping[str, int]) -> dict[str, float]:
+    tp, fp, fn = counts["tp"], counts["fp"], counts["fn"]
+    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
+    return {"precision": precision, "recall": recall, "f1": f1}
