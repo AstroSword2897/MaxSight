@@ -63,14 +63,10 @@ def cmd_validate(args) -> int:
             import torch
             from ml.models.maxsight_cnn import create_model
 
+            from ml.training.checkpoint_io import load_model_weights
+
             model = create_model()
-            ckpt_data = torch.load(str(ckpt), map_location="cpu", weights_only=True)
-            state = (
-                ckpt_data.get("model_state_dict", ckpt_data)
-                if isinstance(ckpt_data, dict)
-                else ckpt_data
-            )
-            model.load_state_dict(state, strict=False)
+            load_model_weights(model, ckpt)
             model.eval()
             x = torch.randn(1, 3, 224, 224)
             with torch.no_grad():
@@ -190,6 +186,8 @@ def cmd_certify(args) -> int:
     ]
     if getattr(args, "artifact", None):
         cmd += ["--artifact", args.artifact]
+    if getattr(args, "ground_truth_manifest", None):
+        cmd += ["--ground-truth-manifest", args.ground_truth_manifest]
     if getattr(args, "hazard_gt", False):
         cmd.append("--hazard-gt")
     if getattr(args, "tools_missing", False):
@@ -202,7 +200,7 @@ def cmd_certify(args) -> int:
         return 0
     import json
 
-    from ml.infra.artifact_signing import ManifestNotAllPassedError, sign_artifact
+    from ml.infra.artifact_signing import ManifestNotAllPassedError, SigningKeyError, sign_artifact
 
     manifest = json.loads(out.read_text(encoding="utf-8"))
     artifact = Path(args.artifact) if args.artifact else None
@@ -210,8 +208,9 @@ def cmd_certify(args) -> int:
         print("certify: --artifact required to sign", file=sys.stderr)
         return 1
     try:
-        sig = sign_artifact(artifact, manifest, output_dir=out.parent)
-    except ManifestNotAllPassedError as exc:
+        # <artifact>.sig.json is written next to the artifact: that is where devices look for it.
+        sig = sign_artifact(artifact, manifest)
+    except (ManifestNotAllPassedError, SigningKeyError) as exc:
         print(f"certify: {exc}", file=sys.stderr)
         return 1
     print(f"certify: signed {sig}")
@@ -299,7 +298,8 @@ def main():
     p_cert.add_argument("--output", required=True, help="Manifest JSON path")
     p_cert.add_argument("--platform", default="torch_ref")
     p_cert.add_argument("--artifact", help="Artifact path for hashing/signing")
-    p_cert.add_argument("--hazard-gt", action="store_true")
+    p_cert.add_argument("--ground-truth-manifest", help="Human-reviewed hazard ground truth manifest (JSONL)")
+    p_cert.add_argument("--hazard-gt", action="store_true", help="Deprecated: requires --ground-truth-manifest")
     p_cert.add_argument("--tools-missing", action="store_true")
     p_cert.add_argument("--sign", action="store_true", help="Sign only when all_passed")
 
