@@ -12,7 +12,7 @@ from torch.optim.lr_scheduler import (
     LinearLR,
     ConstantLR
 )
-from typing import Dict, Optional, Any, Tuple, List
+from typing import Callable, Dict, Optional, Any, Tuple, List
 from pathlib import Path
 import json
 import time
@@ -264,6 +264,7 @@ class ProductionTrainLoop:
         gradnorm_alpha: float = 1.5,  # GradNorm restoring force.
         gradnorm_update_interval: int = 100,  # Update task weights every N iterations.
         max_skipped_batch_ratio: float = DEFAULT_MAX_SKIPPED_BATCH_RATIO,
+        on_epoch_end: Optional[Callable[[int, Dict[str, float]], None]] = None,
     ):
         """Configure the production training loop.
 
@@ -303,6 +304,7 @@ class ProductionTrainLoop:
             gradnorm_alpha: GradNorm restoring force hyperparameter.
             gradnorm_update_interval: Iterations between GradNorm weight updates.
             max_skipped_batch_ratio: Abort epoch when skip ratio exceeds this threshold.
+            on_epoch_end: Called as ``(epoch, metrics)`` after each epoch, before early stopping.
 
         Side effects:
             Creates ``checkpoint_dir``, partitions backbone/head params, and may
@@ -507,6 +509,8 @@ class ProductionTrainLoop:
             log_every=1,  # Log stability every epoch.
         )
         
+        self.on_epoch_end = on_epoch_end
+
         # Training state.
         self.current_epoch = 0
         self.global_step = 0
@@ -1380,6 +1384,25 @@ class ProductionTrainLoop:
         elapsed = time.time() - t0
         self.logger.info(f"Sanity check passed in {elapsed:.1f}s (1 train step + 1 val batch).")
 
+    def _report_epoch(
+        self,
+        epoch: int,
+        train_metrics: Dict[str, Any],
+        learning_rate: float,
+        val_metrics: Optional[Dict[str, float]] = None,
+    ) -> None:
+        """Send one epoch's metrics to ``on_epoch_end``; epochs count from 1, as in health_summary."""
+        if self.on_epoch_end is None:
+            return
+        metrics = {
+            'train_loss': float(train_metrics['loss']),
+            'learning_rate': float(learning_rate),
+            'processed_batches': float(train_metrics.get('processed_batches', 0)),
+            'skipped_batches': float(train_metrics.get('skipped_batches', 0)),
+            **{f'val_{name}': float(value) for name, value in (val_metrics or {}).items()},
+        }
+        self.on_epoch_end(epoch + 1, metrics)
+
     def train(self) -> Dict[str, Any]:
         """Run full training loop."""
         self._require_training_loss()
@@ -1510,6 +1533,7 @@ class ProductionTrainLoop:
                     self.history['val_precision'].append(val_precision)
                     self.history['val_recall'].append(val_recall)
                     self.history['val_f1'].append(val_f1)
+                    self._report_epoch(epoch, train_metrics, current_lr, val_metrics)
                     
                     # Stability check and auto-adjustment (Fix #1: use tracked epoch_losses)
                     if self.stability_manager and len(epoch_losses) > 0:
@@ -1567,6 +1591,7 @@ class ProductionTrainLoop:
                         current_lr,
                     )
                 else:
+                    self._report_epoch(epoch, train_metrics, current_lr)
                     # No validation, just save checkpoint.
                     self._save_checkpoint(epoch, is_best=False)
                     if self.checkpoint_interval > 0 and (epoch + 1) % self.checkpoint_interval == 0:

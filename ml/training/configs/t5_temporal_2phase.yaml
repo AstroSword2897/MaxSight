@@ -103,7 +103,7 @@ checkpoint:
 logging:
   log_dir: "logs/t5_temporal_2phase"
   log_every_n_steps: 50
-  tensorboard: true
+  mlflow: true
 
 # Device
 device: "auto"

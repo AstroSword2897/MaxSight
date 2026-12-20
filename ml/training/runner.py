@@ -16,7 +16,7 @@ import subprocess
 from collections.abc import Sized
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -37,6 +37,9 @@ from ml.training.losses import (
 from ml.training.run_config import ResolvedTrainingConfig
 from ml.training.task_balancing import GradNormMultiHeadLoss
 from ml.training.train_loop import ProductionTrainLoop, write_atomic_torch
+
+if TYPE_CHECKING:
+    from ml.infra.experiment_tracker import RunTracker
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +143,26 @@ def _backup_artifacts(best_ckpt: Path, resolved: ResolvedTrainingConfig) -> None
     logger.info("backup_completed dir=%s", backup_dir)
 
 
+def _record_run_inputs(tracker: RunTracker, resolved: ResolvedTrainingConfig) -> None:
+    """Log every setting that shapes the run as params, and what it ran on as tags."""
+    from ml.infra.mlflow_sink import flatten_params
+
+    settings = {k: v for k, v in resolved.to_canonical_dict().items() if k != "provenance"}
+    tracker.log_params(flatten_params(settings))
+    tags = {
+        "config_hash": resolved.provenance.config_hash,
+        "git_commit": resolved.provenance.git_commit,
+        "git_dirty": resolved.provenance.git_dirty,
+        "dataset_id": resolved.dataset.dataset_id,
+        "dataset_version": resolved.dataset.dataset_version,
+        "dataset_content_hash": resolved.dataset.content_hash,
+        "dataset_manifest_uri": resolved.dataset.manifest_uri,
+    }
+    for key, value in tags.items():
+        if value is not None:
+            tracker.set_tag(key, str(value))
+
+
 def run_training(
     resolved: ResolvedTrainingConfig,
     *,
@@ -149,12 +172,14 @@ def run_training(
     use_audio: bool = False,
     backup: bool = False,
     registry_path: Path | None = None,
+    tracker: RunTracker | None = None,
 ) -> dict[str, Any]:
     """Build everything from `resolved` and run ProductionTrainLoop.
 
     Local + SageMaker share this entrypoint; any divergence belongs in
     ResolvedTrainingConfig, never in the runner. Returns the trainer's
-    result dict augmented with provenance metadata.
+    result dict augmented with provenance metadata. When ``tracker`` is given,
+    rank 0 records the config, per-epoch metrics and artefact locations on it.
     """
     resolved.log_at_startup(logger)
     _seed_everything(resolved.seed)
@@ -170,6 +195,8 @@ def run_training(
         if device == "cuda" and torch.cuda.is_available():
             device = f"cuda:{local_rank}"
         logger.info("distributed backend=%s rank=%d world_size=%d", dist_backend, rank, world_size)
+    if rank != 0:
+        tracker = None
 
     cfg_data = resolved.data
     repo_root = Path(__file__).resolve().parents[2]
@@ -233,6 +260,15 @@ def run_training(
         "provenance_written path=%s hash=%s", provenance_path, resolved.provenance.config_hash
     )
 
+    if tracker is not None:
+        _record_run_inputs(tracker, resolved)
+        tracker.log_artefact(provenance_path, tag="resolved_config")
+
+    def report_epoch(epoch: int, metrics: dict[str, float]) -> None:
+        if tracker is not None:
+            for name, value in metrics.items():
+                tracker.log_metric(name, value, step=epoch)
+
     assert isinstance(model, Module)
     trainer = ProductionTrainLoop(
         model=model,
@@ -266,6 +302,7 @@ def run_training(
         use_gradnorm=resolved.loss.use_gradnorm,
         gradnorm_alpha=resolved.loss.gradnorm_alpha or 1.5,
         gradnorm_update_interval=resolved.loss.gradnorm_update_interval or 100,
+        on_epoch_end=report_epoch,
     )
 
     results = trainer.train()
@@ -278,6 +315,8 @@ def run_training(
     best_ckpt = Path(results.get("best_model_path", "")) if results.get("best_model_path") else None
     if best_ckpt is not None and best_ckpt.exists():
         _stamp_checkpoint(best_ckpt, resolved)
+        if tracker is not None:
+            tracker.log_artefact(best_ckpt, tag="best_checkpoint")
     if backup and best_ckpt is not None:
         _backup_artifacts(best_ckpt, resolved)
 

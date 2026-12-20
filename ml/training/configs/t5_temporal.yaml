@@ -87,7 +87,7 @@ checkpoint:
 logging:
   log_dir: "logs/t5_temporal"
   log_every_n_steps: 50
-  tensorboard: true
+  mlflow: true
 
 # Target: mAP@0.5 >= 0.5 via inference sweep only (no retraining).
 target_metrics:

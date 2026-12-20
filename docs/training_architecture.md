@@ -18,6 +18,16 @@ Training is implemented in `ml/training/` and driven by ops scripts under `scrip
 - **`ml/training/task_balancing.py`:** Task balancing (e.g. GradNorm) to weight multiple tasks so no single task dominates. Used when training many heads jointly.
 - **`ml/training/matching.py`:** Label assignment for detection (e.g. Hungarian matcher) so targets are matched to predictions for loss computation.
 
+## Run tracking
+
+Every run started by `scripts/ops/train_maxsight.py` or `ml/training/sagemaker_entry.py` is recorded by `RunTracker` in `runs/<experiment>/<run_id>/run.json`. With `logging.mlflow: true` (the default in the tier configs) the same record also goes to MLflow.
+
+- **Recorded:** all resolved settings (params), per-epoch train and validation metrics, and tags for the config hash, git commit and dataset version. Files up to 10 MB are copied; larger checkpoints are recorded by path.
+- **Where:** `runs/mlflow.db` locally. Set `MLFLOW_TRACKING_URI` to use a server. SageMaker jobs without that variable write to the job output directory.
+- **View:** `mlflow ui --backend-store-uri sqlite:///runs/mlflow.db` from the repo root.
+- **Failures:** training stops before it starts if MLflow is enabled but not installed or not reachable. Once training is running, tracking errors are logged as `mlflow_write_failed` and training continues.
+- **Telemetry:** MLflow usage reporting is turned off unless `MLFLOW_DISABLE_TELEMETRY` is already set.
+
 ## Validation and metrics
 
 - **`ml/training/validation.py`:** Validation step: run model on val data, compute metrics (e.g. loss, mAP).

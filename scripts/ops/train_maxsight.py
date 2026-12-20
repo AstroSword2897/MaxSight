@@ -18,6 +18,8 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from ml.infra.experiment_tracker import DEFAULT_RUNS_DIR, RunTracker
+from ml.infra.mlflow_sink import sink_from_config
 from ml.training.run_config import (
     _UNSET,
     ConfigValidationError,
@@ -195,14 +197,20 @@ def main() -> None:
         return
 
     try:
-        run_training(
-            resolved,
-            resume_from=args.resume_from,
-            resume_model_only=args.resume_model_only,
-            use_compile=bool(args.compile),
-            use_audio=bool(args.use_audio),
-            backup=bool(args.backup),
-        )
+        with RunTracker(
+            run_id=resolved.run_id,
+            experiment=resolved.experiment,
+            mlflow=sink_from_config(resolved, default_dir=DEFAULT_RUNS_DIR),
+        ) as tracker:
+            run_training(
+                resolved,
+                resume_from=args.resume_from,
+                resume_model_only=args.resume_model_only,
+                use_compile=bool(args.compile),
+                use_audio=bool(args.use_audio),
+                backup=bool(args.backup),
+                tracker=tracker,
+            )
     except Exception:
         logger.exception("training_failed")
         raise
