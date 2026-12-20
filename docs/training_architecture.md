@@ -18,10 +18,21 @@ Training is implemented in `ml/training/` and driven by ops scripts under `scrip
 - **`ml/training/task_balancing.py`:** Task balancing (e.g. GradNorm) to weight multiple tasks so no single task dominates. Used when training many heads jointly.
 - **`ml/training/matching.py`:** Label assignment for detection (e.g. Hungarian matcher) so targets are matched to predictions for loss computation.
 
+## Run tracking
+
+Every run started by `scripts/ops/train_maxsight.py` or `ml/training/sagemaker_entry.py` is recorded by `RunTracker` in `runs/<experiment>/<run_id>/run.json`. With `logging.mlflow: true` (the default in the tier configs) the same record also goes to MLflow.
+
+- **Recorded:** all resolved settings (params), per-epoch train and validation metrics, and tags for the config hash, git commit and dataset version. Files up to 10 MB are copied; larger checkpoints are recorded by path.
+- **Where:** `runs/mlflow.db` locally. Set `MLFLOW_TRACKING_URI` to use a server. SageMaker jobs without that variable write to the job output directory.
+- **View:** `mlflow ui --backend-store-uri sqlite:///runs/mlflow.db` from the repo root.
+- **Failures:** training stops before it starts if MLflow is enabled but not installed or not reachable. Once training is running, tracking errors are logged as `mlflow_write_failed` and training continues.
+- **Telemetry:** MLflow usage reporting is turned off unless `MLFLOW_DISABLE_TELEMETRY` is already set.
+
 ## Validation and metrics
 
 - **`ml/training/validation.py`:** Validation step: run model on val data, compute metrics (e.g. loss, mAP).
-- **`ml/training/metrics.py`:** Metric aggregation (precision, recall, mAP, etc.).
+- **`ml/training/metrics.py`:** Metric aggregation (precision, recall, mAP, etc.). AP is the all-point interpolated average precision (PASCAL VOC 2010 onwards), matched separately at each IoU threshold. mAP averages only the classes that have ground truth, and is NaN (unknown) when no image has any. `DetectionMetrics.summary()` gives the values used by validation and by `scripts/ops/run_checkpoint_inference.py`: `map` (mAP@0.5, used to choose the best checkpoint), `map_50`, `map_75`, precision, recall and F1. Every validation image counts, including images with no detections and images with no objects.
+- **Limit:** validation scores only detections with confidence ≥ 0.3 (`VALIDATION_CONFIDENCE_THRESHOLD` in `train_loop.py`). This caps recall, so the mAP is lower than a COCO-protocol value and should not be compared with published benchmarks.
 - **`ml/training/evaluation.py`:** Evaluation reports (e.g. lighting-aware or condition-specific metrics).
 - **`ml/training/scene_metrics.py`:** Scene-level or retrieval-related metrics if used.
 

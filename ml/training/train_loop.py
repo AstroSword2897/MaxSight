@@ -12,8 +12,10 @@ from torch.optim.lr_scheduler import (
     LinearLR,
     ConstantLR
 )
-from typing import Dict, Optional, Any, Tuple, List
+from typing import Callable, Dict, Optional, Any, Tuple, List
+from itertools import zip_longest
 from pathlib import Path
+import csv
 import json
 import time
 import logging
@@ -59,6 +61,13 @@ except ImportError:
 
 # Setup logging.
 logger = logging.getLogger(__name__)
+
+# Detections below this confidence are not scored during validation. It caps recall, so validation mAP is
+# lower than a full-curve (COCO protocol) value and is not comparable with published benchmarks.
+VALIDATION_CONFIDENCE_THRESHOLD = 0.3
+DETECTION_SUMMARY_KEYS = (
+    "map", "map_50", "map_75", "precision", "recall", "f1", "num_classes_evaluated",
+)
 
 
 def set_seed(seed: int = 42) -> None:
@@ -264,6 +273,7 @@ class ProductionTrainLoop:
         gradnorm_alpha: float = 1.5,  # GradNorm restoring force.
         gradnorm_update_interval: int = 100,  # Update task weights every N iterations.
         max_skipped_batch_ratio: float = DEFAULT_MAX_SKIPPED_BATCH_RATIO,
+        on_epoch_end: Optional[Callable[[int, Dict[str, float]], None]] = None,
     ):
         """Configure the production training loop.
 
@@ -303,6 +313,7 @@ class ProductionTrainLoop:
             gradnorm_alpha: GradNorm restoring force hyperparameter.
             gradnorm_update_interval: Iterations between GradNorm weight updates.
             max_skipped_batch_ratio: Abort epoch when skip ratio exceeds this threshold.
+            on_epoch_end: Called as ``(epoch, metrics)`` after each epoch, before early stopping.
 
         Side effects:
             Creates ``checkpoint_dir``, partitions backbone/head params, and may
@@ -507,6 +518,8 @@ class ProductionTrainLoop:
             log_every=1,  # Log stability every epoch.
         )
         
+        self.on_epoch_end = on_epoch_end
+
         # Training state.
         self.current_epoch = 0
         self.global_step = 0
@@ -931,6 +944,28 @@ class ProductionTrainLoop:
             'skipped_batches': skipped_batches,
         }
     
+    def _record_detections(
+        self, batch_detections: List[List[Dict[str, Any]]], targets: Dict[str, Any], batch_size: int
+    ) -> None:
+        """Add every image of one validation batch to the detection metrics.
+
+        Images with no detections still count (their objects are misses), and so do images without
+        objects (their detections are false positives). ``num_objects`` marks where padding starts.
+        """
+        if len(batch_detections) != batch_size:
+            raise ValueError(
+                f"get_detections returned {len(batch_detections)} images for a batch of {batch_size}"
+            )
+        counts = targets.get('num_objects')
+        for b in range(batch_size):
+            gt_boxes = targets['boxes'][b]
+            num_objects = int(counts[b].item()) if counts is not None else int(gt_boxes.shape[0])
+            self.detection_metrics.record_image(
+                batch_detections[b],
+                gt_boxes[:num_objects].to(self.device),
+                targets['labels'][b][:num_objects].to(self.device),
+            )
+
     def validate(self, epoch: int, use_ema: bool = True) -> Dict[str, float]:
         """Validate model with DetectionMetrics integration."""
         self.model.eval()
@@ -944,6 +979,7 @@ class ProductionTrainLoop:
         # Reset metrics.
         self.detection_metrics.reset()
         self.assistive_eval.reset()
+        metric_failures = 0
         
         with torch.no_grad():
             if self.val_loader is None:
@@ -983,68 +1019,22 @@ class ProductionTrainLoop:
                     except Exception:
                         pass
                     
-                    # Update DetectionMetrics using post-processed detections. Optimized: Process batch detections once instead of per-image.
+                    # Every image counts toward the detection metrics, including images where nothing was
+                    # detected (their objects are misses) and images without objects (false positives).
                     if 'boxes' in outputs and 'classifications' in outputs and 'boxes' in targets:
                         try:
-                            batch_size = images.shape[0]
-                            
-                            # Process entire batch at once (get_detections handles batches efficiently)
                             batch_detections = self.model.get_detections(
                                 outputs,
-                                confidence_threshold=0.3
+                                confidence_threshold=VALIDATION_CONFIDENCE_THRESHOLD,
                             )
-                            
-                            # Process each image's detections from batch results.
-                            for b in range(batch_size):
-                                gt_boxes_b = targets['boxes'][b]
-                                gt_labels_b = targets['labels'][b]
-                                num_objects = int(targets.get('num_objects', torch.tensor([gt_boxes_b.shape[0]]))[b].item())
-                                
-                                if num_objects == 0:
-                                    continue
-                                
-                                # Extract valid ground truth boxes (only actual objects, not padding)
-                                gt_boxes_valid = gt_boxes_b[:num_objects].to(self.device)
-                                gt_labels_valid = gt_labels_b[:num_objects].to(self.device)
-                                
-                                if len(gt_boxes_valid) == 0:
-                                    continue
-                                
-                                # Extract detections for the current image from batch results.
-                                if batch_detections and len(batch_detections) > b and len(batch_detections[b]) > 0:
-                                    detections_list = batch_detections[b]
-                                    
-                                    # Extract predictions from detection dict format.
-                                    pred_boxes_list = []
-                                    pred_labels_list = []
-                                    pred_scores_list = []
-                                    
-                                    for det in detections_list:
-                                        if 'box' in det:
-                                            box = det['box']
-                                            if isinstance(box, (list, tuple)) and len(box) == 4:
-                                                pred_boxes_list.append(box)
-                                                pred_labels_list.append(det.get('class', det.get('class_id', 0)))
-                                                pred_scores_list.append(det.get('confidence', 0.5))
-                                    
-                                    if pred_boxes_list:
-                                        pred_boxes = torch.tensor(pred_boxes_list, device=self.device, dtype=torch.float32)
-                                        pred_labels = torch.tensor(pred_labels_list, device=self.device, dtype=torch.long)
-                                        pred_scores = torch.tensor(pred_scores_list, device=self.device, dtype=torch.float32)
-                                        
-                                        # Update metrics with post-processed predictions.
-                                        if gt_boxes_valid.dim() == 2 and gt_boxes_valid.shape[1] == 4:
-                                            self.detection_metrics.update(
-                                                pred_boxes=pred_boxes,
-                                                pred_labels=pred_labels,
-                                                pred_scores=pred_scores,
-                                                gt_boxes=gt_boxes_valid,
-                                                gt_labels=gt_labels_valid,
-                                                iou_threshold=0.5
-                                            )
+                            self._record_detections(batch_detections, targets, images.shape[0])
                         except Exception as e:
-                            self.logger.debug(f"Detection metrics update skipped for batch {batch_idx}: {e}")
-                            continue
+                            metric_failures += 1
+                            self.logger.error(
+                                "Detection metrics failed for validation batch %d; mAP leaves it out: %s",
+                                batch_idx,
+                                e,
+                            )
                 except Exception as e:
                     self.logger.error(f"Validation failed at batch {batch_idx}: {e}")
                     continue
@@ -1067,34 +1057,20 @@ class ProductionTrainLoop:
                 )
                 avg_loss = float('inf')
         
-        # Compute mAP and other metrics.
+        # Compute mAP and other metrics. A value that cannot be computed is unknown (NaN), never 0.
         try:
-            map_results = self.detection_metrics.compute_map(iou_threshold=0.5)
-            map_50 = map_results.get('mAP@0.5', map_results.get('mAP', 0.0))
-            map_75 = map_results.get('mAP@0.75', 0.0)
-            overall_map = map_results.get('mAP', 0.0)
-            
-            precision = self.detection_metrics.compute_precision()
-            recall = self.detection_metrics.compute_recall()
-            f1 = self.detection_metrics.compute_f1()
+            detection = self.detection_metrics.summary()
         except Exception as e:
-            self.logger.warning(f"Failed to compute metrics: {e}")
-            map_50 = 0.0
-            map_75 = 0.0
-            overall_map = 0.0
-            precision = 0.0
-            recall = 0.0
-            f1 = 0.0
-        
+            self.logger.error("Failed to compute detection metrics; reporting them as unknown: %s", e)
+            detection = dict.fromkeys(DETECTION_SUMMARY_KEYS, float('nan'))
+        if math.isnan(detection['map']):
+            self.logger.warning("Validation mAP is unknown (NaN): no ground-truth objects were recorded")
+
         assistive = self.assistive_eval.compute()
         return {
             'loss': avg_loss,
-            'map': overall_map,
-            'map_50': map_50,
-            'map_75': map_75,
-            'precision': precision,
-            'recall': recall,
-            'f1': f1,
+            **{key: detection[key] for key in DETECTION_SUMMARY_KEYS},
+            'metric_failures': float(metric_failures),
             'assistive_hazard_recall_proxy': assistive['hazard_recall_proxy'],
             'assistive_false_alert_rate_proxy': assistive['false_alert_rate_proxy'],
             'assistive_urgency_level_accuracy': assistive['urgency_level_accuracy'],
@@ -1380,6 +1356,25 @@ class ProductionTrainLoop:
         elapsed = time.time() - t0
         self.logger.info(f"Sanity check passed in {elapsed:.1f}s (1 train step + 1 val batch).")
 
+    def _report_epoch(
+        self,
+        epoch: int,
+        train_metrics: Dict[str, Any],
+        learning_rate: float,
+        val_metrics: Optional[Dict[str, float]] = None,
+    ) -> None:
+        """Send one epoch's metrics to ``on_epoch_end``; epochs count from 1, as in health_summary."""
+        if self.on_epoch_end is None:
+            return
+        metrics = {
+            'train_loss': float(train_metrics['loss']),
+            'learning_rate': float(learning_rate),
+            'processed_batches': float(train_metrics.get('processed_batches', 0)),
+            'skipped_batches': float(train_metrics.get('skipped_batches', 0)),
+            **{f'val_{name}': float(value) for name, value in (val_metrics or {}).items()},
+        }
+        self.on_epoch_end(epoch + 1, metrics)
+
     def train(self) -> Dict[str, Any]:
         """Run full training loop."""
         self._require_training_loss()
@@ -1510,6 +1505,7 @@ class ProductionTrainLoop:
                     self.history['val_precision'].append(val_precision)
                     self.history['val_recall'].append(val_recall)
                     self.history['val_f1'].append(val_f1)
+                    self._report_epoch(epoch, train_metrics, current_lr, val_metrics)
                     
                     # Stability check and auto-adjustment (Fix #1: use tracked epoch_losses)
                     if self.stability_manager and len(epoch_losses) > 0:
@@ -1567,6 +1563,7 @@ class ProductionTrainLoop:
                         current_lr,
                     )
                 else:
+                    self._report_epoch(epoch, train_metrics, current_lr)
                     # No validation, just save checkpoint.
                     self._save_checkpoint(epoch, is_best=False)
                     if self.checkpoint_interval > 0 and (epoch + 1) % self.checkpoint_interval == 0:
@@ -1609,14 +1606,16 @@ class ProductionTrainLoop:
         except Exception as e:
             self.logger.error(f"Failed to save training history: {e}")
         
-        # Also save as CSV for easy plotting with pandas.
+        # Also save as CSV for easy plotting. Without a val loader the val_* lists are
+        # empty, so shorter columns are padded with blanks.
+        csv_path = self.checkpoint_dir / 'training_history.csv'
         try:
-            import pandas as pd
-            df = pd.DataFrame(self.history)
-            csv_path = self.checkpoint_dir / 'training_history.csv'
-            df.to_csv(csv_path, index=False)
-        except ImportError:
-            pass  # Pandas not available, skip CSV export.
+            with open(csv_path, 'w', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow(self.history)
+                writer.writerows(zip_longest(*self.history.values(), fillvalue=''))
+        except OSError as e:
+            self.logger.error(f"Failed to save training history CSV: {e}")
         
         self.logger.info("\nTraining Complete!")
         self.logger.info(f"Best validation mAP: {self.best_val_map:.4f}")

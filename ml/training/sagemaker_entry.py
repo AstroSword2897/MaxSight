@@ -34,6 +34,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from ml.infra.experiment_tracker import RunTracker  # noqa: E402
+from ml.infra.mlflow_sink import sink_from_config  # noqa: E402
 from ml.training.run_config import (  # noqa: E402
     _UNSET,
     ConfigValidationError,
@@ -259,7 +260,12 @@ def run(args: argparse.Namespace) -> None:
     out_dir = output_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    with RunTracker(run_id=resolved.run_id, experiment=resolved.experiment) as tracker:
+    # Without MLFLOW_TRACKING_URI the store goes to the output dir, which SageMaker uploads.
+    with RunTracker(
+        run_id=resolved.run_id,
+        experiment=resolved.experiment,
+        mlflow=sink_from_config(resolved, default_dir=out_dir),
+    ) as tracker:
         tracker.log_params(
             {
                 "tier": resolved.model.tier,
@@ -288,6 +294,7 @@ def run(args: argparse.Namespace) -> None:
             use_compile=False,
             use_audio=False,
             backup=False,
+            tracker=tracker,
         )
 
         ckpt_dir = Path(resolved.checkpoint.save_dir)
@@ -301,7 +308,6 @@ def run(args: argparse.Namespace) -> None:
             if best_path:
                 best_ckpt = Path(best_path)
         if best_ckpt.exists():
-            tracker.log_artefact(best_ckpt, tag="best_checkpoint")
             dest = model_dir() / best_ckpt.name
             dest.parent.mkdir(parents=True, exist_ok=True)
             if best_ckpt != dest:

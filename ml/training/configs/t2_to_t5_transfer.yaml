@@ -161,7 +161,7 @@ checkpoint:
 logging:
   log_dir: "logs/t5_temporal_transfer"
   log_every_n_steps: 50
-  tensorboard: true
+  mlflow: true
   log_transfer_stats: true  # Log transfer statistics
 
 # Device

@@ -95,6 +95,7 @@ test_images/
 
 # Outputs and run artifacts
 outputs/
+/runs/
 baseline_output*
 production_rehearsal*
 throughput_results*

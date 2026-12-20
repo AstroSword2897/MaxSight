@@ -206,7 +206,7 @@ class CheckpointSection:
 class LoggingSection:
     log_dir: str
     log_every_n_steps: int = 50
-    tensorboard: bool = False
+    mlflow: bool = False
 
 
 @dataclass(frozen=True)

@@ -83,7 +83,7 @@ checkpoint:
 logging:
   log_dir: "logs/t1_attention"
   log_every_n_steps: 50
-  tensorboard: true
+  mlflow: true
 
 dataset:
   dataset_id: "maxsight-coco-cleaned"
