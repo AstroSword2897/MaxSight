@@ -1,7 +1,8 @@
 """Experiment and run tracking for the MaxSight ML lifecycle.
 
 Writes structured run records locally under runs/<run_id>/ and optionally
-syncs to SageMaker Experiments when the SDK is available.
+syncs to SageMaker Experiments when the SDK is available, and to MLflow when an
+MlflowSink is passed (training runs build one from ``logging.mlflow``).
 
 Each run captures:
   - Hyperparameters
@@ -25,12 +26,16 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import os
 import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from ml.infra.mlflow_sink import MlflowSink
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +90,7 @@ class RunTracker:
         *,
         sm_experiment: bool = False,
         s3_client=None,
+        mlflow: MlflowSink | None = None,
     ) -> None:
         self.run_id = run_id or f"run_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         self.experiment = experiment
@@ -92,6 +98,9 @@ class RunTracker:
         self._sm_experiment = sm_experiment
         self._s3_client = s3_client
         self._sm_run = None
+        self._mlflow = mlflow
+        # Distributed ranks share one run directory; only rank 0 may write the record.
+        self._writes_record = int(os.environ.get("RANK", "0")) == 0
 
         self.record = RunRecord(run_id=self.run_id, experiment=experiment)
         self._run_dir = self.runs_dir / experiment / self.run_id
@@ -100,6 +109,8 @@ class RunTracker:
     # ── Context manager ───────────────────────────────────────────────────────
 
     def __enter__(self) -> RunTracker:
+        if self._mlflow:
+            self._mlflow.start()
         self.record.started_at = _now()
         self.record.git_sha = _git_sha()
         if self._sm_experiment:
@@ -109,6 +120,8 @@ class RunTracker:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if self._mlflow:
+            self._mlflow.end(failed=exc_type is not None)
         self.record.status = "failed" if exc_type else "completed"
         self.record.finished_at = _now()
         self._save()
@@ -125,6 +138,8 @@ class RunTracker:
         if self._sm_run:
             for k, v in params.items():
                 _sm_log_param(self._sm_run, k, str(v))
+        if self._mlflow:
+            self._mlflow.log_params(params)
         self._save()
 
     def log_metric(
@@ -143,6 +158,8 @@ class RunTracker:
         self.record.metrics.append(entry)
         if self._sm_run:
             _sm_log_metric(self._sm_run, name, value, step)
+        if self._mlflow:
+            self._mlflow.log_metric(name, value, step)
         # Append-only line to a streaming metrics file for live monitoring.
         metrics_file = self._run_dir / "metrics.jsonl"
         with open(metrics_file, "a", encoding="utf-8") as f:
@@ -154,6 +171,8 @@ class RunTracker:
             entry = f"{tag}:{entry}"
         self.record.artefacts.append(entry)
         self._save()
+        if self._mlflow:
+            self._mlflow.log_artefact(path, tag)
 
     def log_dataset_provenance(self, gold_index_path: Path) -> None:
         import hashlib
@@ -166,11 +185,16 @@ class RunTracker:
     def set_tag(self, key: str, value: str) -> None:
         self.record.tags[key] = value
         self._save()
+        if self._mlflow:
+            self._mlflow.set_tag(key, value)
 
     # ── Summary helpers ───────────────────────────────────────────────────────
 
     def best_metric(self, name: str, mode: str = "min") -> float | None:
-        vals = [e["value"] for e in self.record.metrics if e["name"] == name]
+        """Best recorded value; NaN (unknown, e.g. mAP without ground truth) never counts."""
+        vals = [
+            e["value"] for e in self.record.metrics if e["name"] == name and not math.isnan(e["value"])
+        ]
         if not vals:
             return None
         return min(vals) if mode == "min" else max(vals)
@@ -181,6 +205,8 @@ class RunTracker:
     # ── Internal ──────────────────────────────────────────────────────────────
 
     def _save(self) -> None:
+        if not self._writes_record:
+            return
         out = self._run_dir / "run.json"
         out.write_text(json.dumps(self.record.to_dict(), indent=2), encoding="utf-8")
 

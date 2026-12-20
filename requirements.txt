@@ -35,6 +35,9 @@ cryptography>=42.0.0  # Ed25519 model-artifact signatures (ml/runtime/stage_a/si
 # Testing
 pytest>=9.0.1
 
+# Experiment tracking (logging.mlflow in training configs; ml/infra/mlflow_sink.py)
+mlflow>=3.10,<4
+
 # Hyperparameter tuning (AutoML)
 optuna>=3.0.0
 

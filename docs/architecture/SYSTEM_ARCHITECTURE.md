@@ -474,7 +474,7 @@ Every component uses the contract: **Purpose · Inputs · Outputs · Owns · Doe
 | Wearer (novice) | Daily mobility | Haptic urgency + short voice | Defaults favor low cognitive load; critical urgency (≥ `CRITICAL_URGENCY_THRESHOLD` = 3) always surfaced |
 | Wearer (power) | Tuned preferences | Personal mode scaling; denser secondary cues | Must not weaken Stage A contract |
 | Pilot / clinician operator | Evaluation sessions | Overlay + logs + cert summaries | Uses simulator and certification manifests |
-| ML engineer | Training/debug | Desktop consoles, pytest, tensorboard/logs | Desktop-first |
+| ML engineer | Training/debug | Desktop consoles, pytest, MLflow UI, logs | Desktop-first |
 | On-call infra | Deploy/rollback | Ops scripts, CloudWatch-oriented metrics defs | IAM-scoped roles |
 
 **Accessibility:** Non-visual channels (haptic/voice) are first-class for hazards. Overlay is secondary. Therapy prompts are rate-limited separately from hazard alerts (`THERAPY_MAX_PROMPTS_PER_MINUTE`, `THERAPY_MIN_GAP_BETWEEN_PROMPTS_S`). Channel pacing uses `MIN_CHANNEL_INTERVAL_S` (0.3s) for non-emergency outputs.
