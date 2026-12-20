@@ -13,7 +13,9 @@ from torch.optim.lr_scheduler import (
     ConstantLR
 )
 from typing import Callable, Dict, Optional, Any, Tuple, List
+from itertools import zip_longest
 from pathlib import Path
+import csv
 import json
 import time
 import logging
@@ -1634,15 +1636,16 @@ class ProductionTrainLoop:
         except Exception as e:
             self.logger.error(f"Failed to save training history: {e}")
         
-        # Also save as CSV for easy plotting with pandas.
+        # Also save as CSV for easy plotting. Without a val loader the val_* lists are
+        # empty, so shorter columns are padded with blanks.
+        csv_path = self.checkpoint_dir / 'training_history.csv'
         try:
-            import pandas as pd
-            # One Series per column: without a val loader the val_* lists are empty.
-            df = pd.DataFrame({name: pd.Series(values, dtype=float) for name, values in self.history.items()})
-            csv_path = self.checkpoint_dir / 'training_history.csv'
-            df.to_csv(csv_path, index=False)
-        except ImportError:
-            pass  # Pandas not available, skip CSV export.
+            with open(csv_path, 'w', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow(self.history)
+                writer.writerows(zip_longest(*self.history.values(), fillvalue=''))
+        except OSError as e:
+            self.logger.error(f"Failed to save training history CSV: {e}")
         
         self.logger.info("\nTraining Complete!")
         self.logger.info(f"Best validation mAP: {self.best_val_map:.4f}")
