@@ -1612,7 +1612,8 @@ class ProductionTrainLoop:
         # Also save as CSV for easy plotting with pandas.
         try:
             import pandas as pd
-            df = pd.DataFrame(self.history)
+            # One Series per column: without a val loader the val_* lists are empty.
+            df = pd.DataFrame({name: pd.Series(values, dtype=float) for name, values in self.history.items()})
             csv_path = self.checkpoint_dir / 'training_history.csv'
             df.to_csv(csv_path, index=False)
         except ImportError:
