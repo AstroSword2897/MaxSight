@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import time
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -12,8 +13,25 @@ from ml.runtime.stage_a.preprocess import frame_to_nchw_float
 from ml.runtime.stage_a.types import CameraFrame, HazardResult
 
 _ZONE_NAMES = ("near", "medium", "far")
-_DIR_NAMES = ("left", "center", "right")
+_URGENCY_LEVELS = 4
+_UNKNOWN_DIRECTION = "unknown"
 _WEIGHT_SUFFIXES = frozenset({".pt", ".pth"})
+
+
+class StageAOutputError(RuntimeError):
+    """The model did not return a usable output. Callers must report hazard detection as unavailable."""
+
+
+def _required_output(outputs: dict[str, Any], name: str, width: int | None = None) -> torch.Tensor:
+    """Return a finite model output for the single image, or raise."""
+    value = outputs.get(name)
+    if not torch.is_tensor(value) or value.numel() == 0:
+        raise StageAOutputError(f"model returned no {name}")
+    if not torch.isfinite(value).all():
+        raise StageAOutputError(f"model returned a non-finite {name}")
+    if width is not None and value.shape[-1] != width:
+        raise StageAOutputError(f"{name} has {value.shape[-1]} classes, expected {width}")
+    return value
 
 
 class TorchStageARunner:
@@ -82,40 +100,22 @@ class TorchStageARunner:
                 cond = torch.zeros(1, CONDITION_TENSOR_WIDTH, device=self.device)
                 cond[0, condition_mode_to_tensor_index(self.condition_mode)] = 1.0
             outputs = model(images, condition_tensor=cond)
-        urgency_scores = outputs.get("urgency_scores")
-        distance_zones = outputs.get("distance_zones")
-        uncertainty = outputs.get("uncertainty")
+        urgency_scores = _required_output(outputs, "urgency_scores", _URGENCY_LEVELS)[0]
+        distance_zones = _required_output(outputs, "distance_zones", len(_ZONE_NAMES))[0]
+        uncertainty = _required_output(outputs, "uncertainty")
 
-        urgency = 0
-        if urgency_scores is not None:
-            urgency = int(urgency_scores[0].argmax().item())
-
-        distance_zone = "medium"
-        if distance_zones is not None:
-            # Prefer image-level argmax when shape allows; else first spatial cell.
-            dz = distance_zones[0]
-            if dz.dim() >= 2:
-                flat = dz.reshape(-1, dz.shape[-1]).mean(dim=0)
-                distance_zone = _ZONE_NAMES[int(flat.argmax().item()) % len(_ZONE_NAMES)]
-            else:
-                distance_zone = _ZONE_NAMES[int(dz.argmax().item()) % len(_ZONE_NAMES)]
-
-        conf = 0.5
-        if urgency_scores is not None:
-            conf = float(torch.softmax(urgency_scores[0], dim=-1).max().item())
-
-        unc = 0.0
-        if uncertainty is not None:
-            unc = float(uncertainty.reshape(-1)[0].item())
-
-        # Direction is not a dedicated Stage-A head in the frozen MVP; default center.
-        direction = _DIR_NAMES[1]
+        urgency = int(urgency_scores.argmax().item())
+        conf = float(torch.softmax(urgency_scores, dim=-1).max().item())
+        # Image-level zone: average over locations.
+        zone_scores = distance_zones.reshape(-1, len(_ZONE_NAMES)).mean(dim=0)
+        distance_zone = _ZONE_NAMES[int(zone_scores.argmax().item())]
+        unc = float(uncertainty.reshape(-1)[0].item())
         event_type = "hazard" if urgency >= 2 else "none"
         t1 = time.perf_counter()
         return HazardResult(
             event_type=event_type,
             urgency=urgency,
-            direction=direction,
+            direction=_UNKNOWN_DIRECTION,  # T0 has no direction output
             distance_zone=distance_zone,
             confidence=conf,
             uncertainty=unc,
