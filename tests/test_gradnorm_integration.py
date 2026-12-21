@@ -1,232 +1,75 @@
-"""Test GradNorm Integration in Training Loop Tests that GradNorm can be properly integrated and used in the training loop."""
+"""ProductionTrainLoop with GradNorm on the T0 model (the loss itself: tests/unit/test_task_loss_contract.py)."""
 
-import sys
-from pathlib import Path
+from __future__ import annotations
 
-import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader, TensorDataset
+import pytest
 
-# Add parent directory to path.
-sys.path.insert(0, str(Path(__file__).parent.parent))
+torch = pytest.importorskip("torch")
 
-from ml.models.maxsight_cnn import create_model
-from ml.training.train_loop import ProductionTrainLoop
+from ml.models.maxsight_cnn import CapabilityTier, TierConfig, create_model  # noqa: E402
+from ml.training.losses import (  # noqa: E402
+    BoxRegressionLoss,
+    ClassificationLoss,
+    DistanceZoneLoss,
+    MultiHeadLoss,
+    ObjectnessLoss,
+    UrgencyLoss,
+)
+from ml.training.optim import is_backbone  # noqa: E402
+from ml.training.train_loop import ProductionTrainLoop  # noqa: E402
+from torch.utils.data import DataLoader  # noqa: E402
 
-
-def create_dummy_loss_fn():
-    """Create a dummy loss function that returns per-head losses."""
-
-    class DummyLoss(nn.Module):
-        def __init__(self):
-            super().__init__()
-
-        def forward(self, outputs: dict, targets: dict) -> dict:
-            """Return loss dict with per-head losses."""
-            device = list(outputs.values())[0].device if outputs else torch.device("cpu")
-
-            # Extract losses for different heads.
-            loss_dict = {
-                "total_loss": torch.tensor(1.0, device=device, requires_grad=True),
-                "classification_loss": torch.tensor(0.5, device=device, requires_grad=True),
-                "localization_loss": torch.tensor(0.3, device=device, requires_grad=True),
-                "objectness_loss": torch.tensor(0.2, device=device, requires_grad=True),
-            }
-            return loss_dict
-
-    return DummyLoss()
+NUM_CLASSES = 10
 
 
-def test_gradnorm_availability():
-    """Test that GradNorm is available and can be imported."""
-    print("Testing GradNorm availability...")
-
-    try:
-        from ml.training.task_balancing import GradNormMultiHeadLoss
-
-        # Verifies the class is actually usable (not just importable)
-        assert GradNormMultiHeadLoss is not None
-        assert callable(GradNormMultiHeadLoss)
-        print("OK GradNormMultiHeadLoss imported successfully")
-        return True
-    except ImportError as e:
-        print(f"FAIL GradNorm not available: {e}")
-        return False
+def _sample(index: int) -> dict[str, torch.Tensor]:
+    return {
+        "images": torch.randn(3, 224, 224, generator=torch.Generator().manual_seed(index)),
+        "labels": torch.tensor([index]),
+        "boxes": torch.tensor([[0.5, 0.5, 0.3, 0.3]]),
+        "distance": torch.tensor([index % 3]),
+        "urgency": torch.tensor(index % 4),
+        "num_objects": torch.tensor(1),
+    }
 
 
-def test_gradnorm_initialization():
-    """Test that GradNorm can be initialized."""
-    print("\nTesting GradNorm initialization...")
-
-    try:
-        from ml.training.task_balancing import GradNormMultiHeadLoss
-
-        # Create dummy head losses.
-        head_losses = {
-            "classification": nn.MSELoss(),
-            "localization": nn.MSELoss(),
-            "objectness": nn.BCELoss(),
+def _loss() -> MultiHeadLoss:
+    return MultiHeadLoss(
+        {
+            "objectness": ObjectnessLoss(),
+            "classification": ClassificationLoss(num_classes=NUM_CLASSES),
+            "box": BoxRegressionLoss(),
+            "distance": DistanceZoneLoss(),
+            "urgency": UrgencyLoss(),
         }
-
-        # Initialize GradNorm.
-        gradnorm = GradNormMultiHeadLoss(head_losses=head_losses, alpha=1.5, update_interval=100)
-
-        print("OK GradNorm initialized successfully")
-        print(f"   - Number of heads: {gradnorm.num_heads}")
-        print(f"   - Alpha: {gradnorm.alpha}")
-        print(f"   - Update interval: {gradnorm.update_interval}")
-        return True, gradnorm
-    except Exception as e:
-        print(f"FAIL GradNorm initialization failed: {e}")
-        import traceback
-
-        traceback.print_exc()
-        return False, None
+    )
 
 
-def test_training_loop_with_gradnorm():
-    """Test that training loop accepts GradNorm parameters."""
-    print("\nTesting training loop with GradNorm parameters...")
+def test_train_epoch_updates_the_model_and_the_task_weights(tmp_path):
+    torch.manual_seed(0)
+    model = create_model(
+        num_classes=NUM_CLASSES, use_audio=False, tier_config=TierConfig.for_tier(CapabilityTier.T0_BASELINE_CNN)
+    )
+    trainer = ProductionTrainLoop(
+        model=model,
+        train_loader=DataLoader([_sample(i) for i in range(4)], batch_size=2),
+        loss_fn=_loss(),
+        device="cpu",
+        num_epochs=1,
+        warmup_epochs=0,
+        ema_decay=0.0,
+        use_mixed_precision=False,
+        checkpoint_dir=str(tmp_path),
+        use_gradnorm=True,
+        gradnorm_update_interval=1,
+    )
+    head_before = model.cls_head[-1].weight.detach().clone()
 
-    try:
-        # Create a small model.
-        model = create_model(num_classes=10)  # Small for testing.
+    metrics = trainer.train_epoch(0)
 
-        # Create dummy data.
-        images = torch.randn(4, 3, 224, 224)
-        targets = {
-            "classifications": torch.randint(0, 10, (4, 196)),
-            "boxes": torch.rand(4, 196, 4),
-            "objectness": torch.rand(4, 196),
-        }
-        dataset = TensorDataset(images, torch.zeros(4))  # Dummy dataset.
-        loader = DataLoader(dataset, batch_size=2)
-
-        # Create loss function.
-        loss_fn = create_dummy_loss_fn()
-
-        # Create training loop with GradNorm.
-        try:
-            trainer = ProductionTrainLoop(
-                model=model,
-                train_loader=loader,
-                val_loader=None,
-                loss_fn=loss_fn,
-                device="cpu",
-                num_epochs=1,
-                use_gradnorm=True,  # Enable GradNorm.
-                gradnorm_alpha=1.5,
-                gradnorm_update_interval=50,
-            )
-
-            print("OK Training loop created with GradNorm enabled")
-            print(f"   - use_gradnorm: {trainer.use_gradnorm}")
-            return True
-        except Exception as e:
-            print(f"WARNING Training loop creation failed: {e}")
-            print("   This is expected if GradNorm requires specific loss structure")
-            import traceback
-
-            traceback.print_exc()
-            return False
-    except Exception as e:
-        print(f"FAIL Test failed: {e}")
-        import traceback
-
-        traceback.print_exc()
-        return False
-
-
-def test_gradnorm_loss_computation():
-    """Test that GradNorm can compute losses."""
-    print("\nTesting GradNorm loss computation...")
-
-    try:
-        from ml.training.task_balancing import GradNormMultiHeadLoss
-
-        # Create dummy head losses.
-        head_losses = {
-            "classification": nn.MSELoss(),
-            "localization": nn.MSELoss(),
-        }
-
-        gradnorm = GradNormMultiHeadLoss(
-            head_losses=head_losses,
-            alpha=1.5,
-            update_interval=1,  # Update every iteration for testing.
-        )
-
-        # Create dummy outputs and targets.
-        outputs = {
-            "classifications": torch.randn(2, 196, 10),
-            "boxes": torch.randn(2, 196, 4),
-        }
-        targets = {
-            "classifications": torch.randint(0, 10, (2, 196)),
-            "boxes": torch.rand(2, 196, 4),
-        }
-
-        # Create dummy model for gradient computation.
-        model = nn.Linear(10, 10)
-
-        # Compute loss.
-        total_loss, metrics = gradnorm(outputs, targets, model=model)
-
-        print("OK GradNorm loss computation successful")
-        print(f"   - Total loss: {total_loss.item():.4f}")
-        print(f"   - Metrics keys: {list(metrics.keys())}")
-        return True
-    except Exception as e:
-        print(f"FAIL GradNorm loss computation failed: {e}")
-        import traceback
-
-        traceback.print_exc()
-        return False
-
-
-def main():
-    """Run all GradNorm integration tests."""
-    print("=" * 60)
-    print("GradNorm Integration Tests")
-    print("=" * 60)
-
-    results = []
-
-    # Test 1: Availability.
-    results.append(("Availability", test_gradnorm_availability()))
-
-    # Test 2: Initialization.
-    init_success, gradnorm = test_gradnorm_initialization()
-    results.append(("Initialization", init_success))
-
-    # Test 3: Training loop integration.
-    results.append(("Training Loop Integration", test_training_loop_with_gradnorm()))
-
-    # Test 4: Loss computation.
-    if init_success:
-        results.append(("Loss Computation", test_gradnorm_loss_computation()))
-
-    # Summary.
-    print("\n" + "=" * 60)
-    print("Test Summary")
-    print("=" * 60)
-
-    passed = sum(1 for _, result in results if result)
-    total = len(results)
-
-    for test_name, result in results:
-        status = "PASS" if result else "FAIL"
-        print(f"{status}: {test_name}")
-
-    print(f"\nTotal: {passed}/{total} tests passed")
-
-    if passed == total:
-        print("All tests passed!")
-        return 0
-    else:
-        print("WARNING Some tests failed - check output above")
-        return 1
-
-
-if __name__ == "__main__":
-    exit(main())
+    assert metrics["skipped_batches"] == 0
+    weights = trainer.gradnorm_loss.task_weights
+    assert torch.isfinite(weights).all()
+    assert not torch.equal(weights, torch.ones_like(weights))
+    assert len(trainer.gradnorm_loss.shared_params) == sum(is_backbone(n) for n, _ in model.named_parameters())
+    assert not torch.equal(head_before, model.cls_head[-1].weight)

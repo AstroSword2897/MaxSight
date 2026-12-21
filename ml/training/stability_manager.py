@@ -211,14 +211,17 @@ class StabilityManager:
         return metrics
 
     def _set_lr(self, new_lr: float):
-        """Set learning rate for all param groups."""
+        """Move the first group to ``new_lr`` and scale the others by the same factor."""
+        current = self.optimizer.param_groups[0]["lr"]
+        factor = new_lr / current if current > 0 else 1.0
         for param_group in self.optimizer.param_groups:
-            param_group["lr"] = new_lr
+            param_group["lr"] = max(param_group["lr"] * factor, self.min_lr)
 
     def _set_weight_decay(self, new_wd: float):
-        """Set weight decay for all param groups."""
+        """Set weight decay for the groups that use it; normalization and bias values stay at zero."""
         for param_group in self.optimizer.param_groups:
-            param_group["weight_decay"] = new_wd
+            if param_group["weight_decay"] > 0:
+                param_group["weight_decay"] = new_wd
 
     def get_summary(self) -> dict[str, Any]:
         """Get summary of stability management."""
