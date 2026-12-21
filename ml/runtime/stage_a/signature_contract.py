@@ -16,7 +16,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 import yaml
 from cryptography.exceptions import InvalidSignature
@@ -119,7 +119,7 @@ def canonical_payload(instance: dict[str, Any]) -> bytes:
     return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
 
-def is_release_number(value: Any) -> bool:
+def is_release_number(value: Any) -> TypeGuard[int]:
     """A whole number of at least 1. JSON true is an int in Python, so it is excluded explicitly."""
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
 

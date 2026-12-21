@@ -38,7 +38,7 @@ jobs:
       - name: Set up Python CI
         uses: ./.github/actions/setup-python-ci
         with:
-          python-version: "3.12"  # zizmor needs 3.11+
+          python-version: "3.15"
           profile: security
 
       - name: actionlint (syntax, expressions, shellcheck on run blocks)
@@ -98,45 +98,23 @@ jobs:
       - name: Set up Python CI
         uses: ./.github/actions/setup-python-ci
         with:
-          python-version: "3.12"  # zizmor needs 3.11+
+          python-version: "3.15"
           profile: security
 
-      - name: Resolve the versions pip would install
+      - name: Lock files match requirements.txt
         run: |
           set -euo pipefail
-          for version in 3.12 3.10; do
-            uv pip compile --quiet --python-version "$version" \
-              --python-platform x86_64-manylinux_2_28 \
-              requirements.txt requirements-production.txt --output-file "/tmp/lock-${version}.txt"
-          done
+          scripts/infra/update_locks.sh
+          git diff --exit-code -- requirements-lock \
+            || { echo "::error title=Stale lock files::run scripts/infra/update_locks.sh and commit the result"; exit 1; }
 
-      - name: Audit Python 3.12 (blocking)
-        run: pip-audit --disable-pip --no-deps -r /tmp/lock-3.12.txt
-
-      - name: Audit Python 3.10 (reported, not blocking)
-        # 3.10 is end of life and some fixed releases need 3.11+, so nothing in this repository can
-        # clear these. They go away when the SageMaker images move off py310.
+      - name: Audit every locked version (Python 3.13 and 3.15)
+        # PyPI has no +cpu or +cu132 builds, so look those up under the plain version.
         run: |
           set -euo pipefail
-          rc=0
-          pip-audit --disable-pip --no-deps -r /tmp/lock-3.10.txt -f json -o /tmp/audit-3.10.json || rc=$?
-          if [[ ! -s /tmp/audit-3.10.json ]]; then
-            echo "::error title=Python 3.10 audit did not run::pip-audit exited ${rc} without a report"
-            exit 1
-          fi
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          packages = json.loads(Path("/tmp/audit-3.10.json").read_text(encoding="utf-8"))["dependencies"]
-          bad = {f"{p['name']} {p['version']}": len(p["vulns"]) for p in packages if p.get("vulns")}
-          line = ", ".join(f"{name} ({count})" for name, count in sorted(bad.items())) or "none"
-          if bad:
-              print(f"::warning title=Python 3.10 is end of life::Known vulnerabilities on Python 3.10: {line}")
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
-              fh.write(f"## Dependency audit, Python 3.10 (not blocking)\n\nKnown vulnerabilities: {line}\n")
-          PY
+          grep -hoE '^[a-z0-9._-]+==[^ ;]+' requirements-lock/*.txt \
+            | sed -E 's/\+(cpu|cu132)$//' | sort -u > /tmp/audit.txt
+          pip-audit --disable-pip --no-deps -r /tmp/audit.txt
 
   codeql:
     # Alerts go to the Security tab, visible only to people with write access.

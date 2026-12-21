@@ -5,7 +5,7 @@ inputs:
   python-version:
     description: Python version
     required: false
-    default: "3.10"
+    default: "3.15"
   profile:
     description: "Dependency profile: lint|security|contracts|drift|ops|torch-cpu|torch-cpu-full"
     required: true
@@ -27,6 +27,7 @@ runs:
           requirements-ci/drift.txt
           requirements-ci/ops.txt
           requirements-ci/torch-cpu.txt
+          requirements-lock/cpu.txt
           .github/actions/setup-python-ci/action.yml
 
     - name: Upgrade pip
@@ -61,14 +62,13 @@ runs:
             pip install -r requirements-ci/ops.txt
             ;;
           torch-cpu)
-            pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
+            # Slim, but with the same torch versions as the full install.
+            grep -E '^torch(vision|audio)?==' requirements.txt > /tmp/torch.txt
+            pip install -r /tmp/torch.txt --index-url https://download.pytorch.org/whl/cpu
             pip install -r requirements-ci/torch-cpu.txt
             ;;
           torch-cpu-full)
-            pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
-            pip install --no-deps -r requirements.txt || pip install -r requirements.txt
-            pip install -r requirements-ci/torch-cpu.txt
-            pip install pytest pytest-cov
+            pip install --only-binary :all: --require-hashes -r requirements-lock/cpu.txt
             ;;
           *)
             echo "Unknown profile: $PROFILE" >&2

@@ -3,7 +3,7 @@
 # Required merge gates (when path filter matches, or forced on main/develop/dispatch):
 #   lint, regression-guards, stage-a-contracts, safety-gates (+ cert-matrix-contract), phone-app-layer,
 #   infra-iam, rag-reliability, drift-checks, torch-model-smoke / torch-condition-tensor /
-#   torch-timing (when torch_model), unit-tests-cpu + unit-tests-py312 (when ml_heavy/forced),
+#   torch-timing (when torch_model), unit-tests-cpu + unit-tests-py313 (when ml_heavy/forced),
 #   sagemaker-ops (when ops).
 # Quality baseline drift lives in quality.yml (quality-drift).
 #
@@ -22,6 +22,7 @@
 #   ci          -> .github/**, requirements-ci/** (runs every job: these affect all of them)
 #
 # Workflow lint, secret scan, dependency audit and CodeQL live in security.yml.
+# The SageMaker container is built and tested in container.yml.
 #
 # TODO(P0): cert-matrix-post-export for litert+coreml × 13 clinical modes (fail-closed before sign).
 
@@ -94,6 +95,7 @@ jobs:
             ci:
               - '.github/**'
               - 'requirements-ci/**'
+              - 'requirements-lock/**'
             stage_a:
               - 'ml/runtime/stage_a/**'
               - 'ml/infra/artifact_signing.py'
@@ -187,6 +189,7 @@ jobs:
               - 'tests/test_sagemaker_integration.py'
               - 'tests/test_production_remediation.py'
               - 'tests/test_ops_launchers.py'
+              - 'tests/test_sagemaker_jobs.py'
             any_code:
               - 'ml/**'
               - 'app/**'
@@ -539,7 +542,7 @@ jobs:
         pytest tests/test_timing_enforcement.py -q --tb=short --junitxml=artifacts/torch-timing-junit.xml
 
   unit-tests-cpu:
-    name: Unit tests CPU
+    name: Unit tests Python 3.15
     needs: detect-changes
     if: needs.detect-changes.outputs.ml_heavy == 'true'
     uses: ./.github/workflows/reusable-python.yml
@@ -553,32 +556,32 @@ jobs:
       junit-path: artifacts/unit-junit.xml
       commands: |
         set -euo pipefail
-        pytest tests/ -q -rs --tb=short --maxfail=10 -m "not benchmark" --junitxml=artifacts/unit-junit.xml
-        python scripts/infra/validate_train_loop_contracts.py
-
-  unit-tests-py312:
-    # The README and environment.yml install Python 3.12, and 3.10 stopped getting security fixes in
-    # October 2026. Coverage runs here because sys.monitoring (3.12+) makes it cheap.
-    name: Unit tests Python 3.12
-    needs: detect-changes
-    if: needs.detect-changes.outputs.ml_heavy == 'true'
-    uses: ./.github/workflows/reusable-python.yml
-    with:
-      name: unit-tests-py312
-      python-version: "3.12"
-      profile: torch-cpu-full
-      timeout-minutes: 45
-      free-disk: true
-      artifact-name: unit-py312-artifacts
-      artifact-path: artifacts/
-      junit-path: artifacts/unit-py312-junit.xml
-      commands: |
-        set -euo pipefail
         export COVERAGE_CORE=sysmon
         # Measured at 51% in December 2026. This floor only stops it falling; the goal is 80%.
         pytest tests/ -q -rs --tb=short --maxfail=10 -m "not benchmark" \
           --cov --cov-report=term --cov-report=xml:artifacts/coverage.xml --cov-fail-under=50 \
-          --junitxml=artifacts/unit-py312-junit.xml
+          --junitxml=artifacts/unit-junit.xml
+        python scripts/infra/validate_train_loop_contracts.py
+
+  unit-tests-py313:
+    # The Core ML export runs on 3.13, because coremltools does not support 3.15.
+    name: Unit tests Python 3.13
+    needs: detect-changes
+    if: needs.detect-changes.outputs.ml_heavy == 'true'
+    uses: ./.github/workflows/reusable-python.yml
+    with:
+      name: unit-tests-py313
+      python-version: "3.13"
+      profile: torch-cpu-full
+      timeout-minutes: 45
+      free-disk: true
+      artifact-name: unit-py313-artifacts
+      artifact-path: artifacts/
+      junit-path: artifacts/unit-py313-junit.xml
+      commands: |
+        set -euo pipefail
+        pytest tests/ -q -rs --tb=short --maxfail=10 -m "not benchmark" \
+          --junitxml=artifacts/unit-py313-junit.xml
 
   sagemaker-ops:
     name: SageMaker ops
@@ -593,7 +596,7 @@ jobs:
       artifact-path: artifacts/
       commands: |
         set -euo pipefail
-        pytest tests/test_sagemaker_integration.py -v --tb=short
+        pytest tests/test_sagemaker_integration.py tests/test_sagemaker_jobs.py -v --tb=short
         python scripts/infra/validate_infra_stubs.py
         python scripts/infra/validate_train_loop_contracts.py
         pytest tests/test_ops_launchers.py -v --tb=short
@@ -637,7 +640,7 @@ jobs:
       - torch-condition-tensor
       - torch-timing
       - unit-tests-cpu
-      - unit-tests-py312
+      - unit-tests-py313
       - sagemaker-ops
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -658,7 +661,7 @@ jobs:
             torch-condition-tensor=${{ needs.torch-condition-tensor.result }}
             torch-timing=${{ needs.torch-timing.result }}
             unit-tests-cpu=${{ needs.unit-tests-cpu.result }}
-            unit-tests-py312=${{ needs.unit-tests-py312.result }}
+            unit-tests-py313=${{ needs.unit-tests-py313.result }}
             sagemaker-ops=${{ needs.sagemaker-ops.result }}
         run: |
           set -euo pipefail

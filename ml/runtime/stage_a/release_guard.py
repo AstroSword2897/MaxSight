@@ -59,7 +59,7 @@ class ReleaseGuard:
         instance = check_artifact_signature(artifact, policy=self._policy)
         if instance is None:
             return None
-        release = instance["release_number"]
+        release: int = instance["release_number"]
         minimum = self._policy.minimum_release_number
         if release < minimum:
             raise SignatureError(f"release {release} is below this app's minimum {minimum}")
