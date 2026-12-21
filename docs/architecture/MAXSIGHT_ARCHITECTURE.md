@@ -435,7 +435,7 @@ near-duplicate check.
 ### 12.3 Model artifact signing (instance contract + YAML policy)
 
 - **Contract:** `docs/contracts/schemas/artifact_signature.json`. Each artifact `model.pt` ships
-  `model.pt.sig.json` containing `schema_version`, `artifact_name`, `artifact_sha256`,
+  `model.pt.sig.json` containing `schema_version`, `artifact_name`, `artifact_sha256`, `release_number`,
   `algorithm: ed25519`, `key_id` (16 hex of SHA-256 of the raw public key), `signed_at`,
   `certification` (the all-pass manifest) and `signature` (base64, 64 bytes). The signature covers the
   canonical JSON of all other fields, so editing any of them invalidates it.

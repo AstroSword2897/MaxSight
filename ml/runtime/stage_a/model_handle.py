@@ -35,6 +35,14 @@ class SmokeProbe(Protocol):
 VerifyFn = Callable[[Path], bool]
 
 
+class ReleaseCheck(Protocol):
+    """Blocks a silent downgrade; see ml/runtime/stage_a/release_guard.py."""
+
+    def check(self, artifact: Path) -> int | None: ...
+
+    def record(self, release: int | None) -> None: ...
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -76,9 +84,18 @@ def resolve_model_handle(
     calibration_frame_path: Path | None = None,
     smoke_probe: SmokeProbe,
     verify_signature: VerifyFn | None = None,
+    release_guard: ReleaseCheck | None = None,
     load_calibration_image: Callable[[Path], CameraFrame] | None = None,
 ) -> ModelHandle:
-    """Resolve ACTIVE → LKG → REFUSED using checksum, verify hook, and smoke probe."""
+    """Resolve ACTIVE → LKG → REFUSED using checksum, verify hook, release guard and smoke probe.
+
+    The release guard applies to ACTIVE only: the last-known-good model is bundled with the app. Without an
+    injected verify hook the default guard is used, so a device cannot skip the downgrade check by accident.
+    """
+    if release_guard is None and verify_signature is None:
+        from ml.runtime.stage_a.release_guard import ReleaseGuard
+
+        release_guard = ReleaseGuard()
     verify = verify_signature or default_verify_signature
     lkg = lkg_path or (DEFAULT_LKG_DIR / "weights.stub")
     calib_path = calibration_frame_path or DEFAULT_CALIBRATION
@@ -108,12 +125,16 @@ def resolve_model_handle(
             if not verify(path):
                 logger.info("stage_a.resolve verify_failed path=%s state=%s", path, state.value)
                 continue
+            guard = release_guard if state is ResolutionState.ACTIVE else None
+            release = guard.check(path) if guard else None
             digest = _sha256_file(path)
             frame = _load_frame(calib_path)
             result = smoke_probe(frame, path)
             if not _is_well_formed(result):
                 logger.info("stage_a.resolve smoke_malformed path=%s state=%s", path, state.value)
                 continue
+            if guard:
+                guard.record(release)
             logger.info("stage_a.resolve ok state=%s hash=%s", state.value, digest[:12])
             return ModelHandle(artifact_path=path, state=state, model_hash=digest)
         except Exception as exc:  # noqa: BLE001 — fail closed per candidate

@@ -99,6 +99,7 @@ jobs:
               - 'ml/infra/artifact_signing.py'
               - 'configs/security/artifact_signing.yaml'
               - 'docs/contracts/schemas/artifact_signature.json'
+              - 'docs/contracts/schemas/artifact_rollback.json'
               - 'scripts/infra/generate_signing_keypair.py'
               - 'scripts/infra/validate_stage_a_isolation.py'
               - 'tests/test_stage_a_*.py'
@@ -107,6 +108,7 @@ jobs:
               - 'tests/test_signature_in_resolution.py'
               - 'tests/test_artifact_signing.py'
               - 'tests/test_artifact_signature_contract.py'
+              - 'tests/test_release_guard.py'
             safety:
               - 'ml/evaluation/**'
               - 'ml/config/safety_gates.yaml'
@@ -114,6 +116,7 @@ jobs:
               - 'scripts/infra/run_safety_gate_ci.py'
               - 'scripts/product/run.py'
               - 'tests/test_safety_gates_*.py'
+              - 'tests/unit/test_safety_gate_inputs.py'
               - 'tests/test_run_safety_gate_ci.py'
               - 'tests/test_product_run_certify.py'
               - 'tests/test_certification_manifest_schema.py'
@@ -277,6 +280,7 @@ jobs:
                tests/test_signature_in_resolution.py \
                tests/test_artifact_signing.py \
                tests/test_artifact_signature_contract.py \
+               tests/test_release_guard.py \
                -q --tb=short --junitxml=artifacts/stage-a-junit.xml
         python scripts/infra/validate_stage_a_isolation.py --self-test
         python scripts/infra/validate_stage_a_isolation.py
@@ -301,6 +305,7 @@ jobs:
         set -euo pipefail
         pytest tests/test_safety_gates_yaml_load.py \
                tests/test_safety_gates_eval.py \
+               tests/unit/test_safety_gate_inputs.py \
                tests/test_run_safety_gate_ci.py \
                tests/test_product_run_certify.py \
                tests/test_certification_manifest_schema.py \

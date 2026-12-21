@@ -8,6 +8,7 @@ whether unsigned artifacts are refused and which dev fixtures are the explicit e
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -17,8 +18,11 @@ import pytest
 jsonschema = pytest.importorskip("jsonschema")
 serialization = pytest.importorskip("cryptography.hazmat.primitives.serialization")
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
-
-from ml.infra.artifact_signing import ManifestNotAllPassedError, SigningKeyError, sign_artifact  # noqa: E402
+from ml.infra.artifact_signing import (  # noqa: E402
+    ManifestNotAllPassedError,
+    SigningKeyError,
+    sign_artifact,
+)
 from ml.runtime.stage_a.signature_contract import (  # noqa: E402
     SignatureError,
     check_artifact_signature,
@@ -31,9 +35,9 @@ REPO = Path(__file__).resolve().parents[1]
 SCHEMA = REPO / "docs" / "contracts" / "schemas" / "artifact_signature.json"
 
 
-def _manifest(all_passed: bool = True) -> dict:
+def _manifest(all_passed: bool = True, data: bytes = b"weights-v1") -> dict:
     return {
-        "schema_version": "1.0.0", "artifact_hash": "x", "platform": "torch_ref", "all_passed": all_passed,
+        "schema_version": "1.0.0", "artifact_hash": hashlib.sha256(data).hexdigest(), "platform": "torch_ref", "all_passed": all_passed,
         "cells": [{"condition_mode": "glaucoma", "platform": "torch_ref",
                    "status": "passed" if all_passed else "failed", "metrics": {}, "gates_failed": []}],
         "summary": {"passed": 1, "failed": 0, "blocked": 0, "skipped": 0, "xfailed": 0},
@@ -65,7 +69,7 @@ def _artifact(tmp_path: Path, name: str = "active.pt", data: bytes = b"weights-v
 def _signed(tmp_path, keys) -> tuple[Path, Path]:
     _, private_path, policy = keys
     artifact = _artifact(tmp_path)
-    instance = sign_artifact(artifact, _manifest(), private_key_path=private_path, policy=policy)
+    instance = sign_artifact(artifact, _manifest(), release_number=1, private_key_path=private_path, policy=policy)
     return artifact, instance
 
 
@@ -123,28 +127,28 @@ def test_signing_without_a_private_key_refuses_instead_of_inventing_one(tmp_path
     _, _, policy = keys
     monkeypatch.delenv(policy.private_key_env, raising=False)
     with pytest.raises(SigningKeyError):
-        sign_artifact(_artifact(tmp_path), _manifest(), policy=policy)
+        sign_artifact(_artifact(tmp_path), _manifest(), release_number=1, policy=policy)
 
 
 def test_signing_reads_the_key_path_from_the_policy_env_var(tmp_path, keys, monkeypatch):
     _, private_path, policy = keys
     monkeypatch.setenv(policy.private_key_env, str(private_path))
     artifact = _artifact(tmp_path)
-    sign_artifact(artifact, _manifest(), policy=policy)
+    sign_artifact(artifact, _manifest(), release_number=1, policy=policy)
     check_artifact_signature(artifact, policy=policy)
 
 
 def test_signing_refuses_an_uncertified_artifact(tmp_path, keys):
     _, private_path, policy = keys
     with pytest.raises(ManifestNotAllPassedError):
-        sign_artifact(_artifact(tmp_path), _manifest(all_passed=False), private_key_path=private_path, policy=policy)
+        sign_artifact(_artifact(tmp_path), _manifest(all_passed=False), release_number=1, private_key_path=private_path, policy=policy)
 
 
 def test_kms_mode_is_refused_because_devices_cannot_verify_it(tmp_path, keys, monkeypatch):
     _, private_path, policy = keys
     monkeypatch.setenv("MAXSIGHT_SIGNING_MODE", "kms")
     with pytest.raises(RuntimeError, match="kms"):
-        sign_artifact(_artifact(tmp_path), _manifest(), private_key_path=private_path, policy=policy)
+        sign_artifact(_artifact(tmp_path), _manifest(), release_number=1, private_key_path=private_path, policy=policy)
 
 
 # --- verification on the device -------------------------------------------------------------------
@@ -187,7 +191,7 @@ def test_a_signature_from_an_untrusted_key_is_refused(tmp_path, keys):
     other.write_bytes(Ed25519PrivateKey.generate().private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     artifact = _artifact(tmp_path)
-    sign_artifact(artifact, _manifest(), private_key_path=other, policy=policy)
+    sign_artifact(artifact, _manifest(), release_number=1, private_key_path=other, policy=policy)
     with pytest.raises(SignatureError, match="key"):
         check_artifact_signature(artifact, policy=policy)
 
@@ -254,6 +258,6 @@ def test_keypair_script_output_signs_and_verifies(tmp_path, keys):
     assert oct(private_out.stat().st_mode & 0o777) == "0o600"
     policy = replace(keys[2], public_keys_dir=keys_dir)
     artifact = _artifact(tmp_path)
-    instance = json.loads(sign_artifact(artifact, _manifest(), private_key_path=private_out, policy=policy).read_text())
+    instance = json.loads(sign_artifact(artifact, _manifest(), release_number=1, private_key_path=private_out, policy=policy).read_text())
     assert instance["key_id"] == kid
     check_artifact_signature(artifact, policy=policy)

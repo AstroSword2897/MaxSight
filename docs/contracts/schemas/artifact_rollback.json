@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://maxsight.local/schemas/artifact_rollback.json",
+  "title": "ArtifactRollback",
+  "description": "Contract for <artifact>.rollback.json: a signed permission to load one exact older model in place of one release. Signed like artifact_signature.json. It stops working once a later release is accepted. Runtime mirror: ml/runtime/stage_a/signature_contract.validate_rollback.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "artifact_sha256",
+    "replaces_release",
+    "reason",
+    "algorithm",
+    "key_id",
+    "signed_at",
+    "signature"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "artifact_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "replaces_release": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The highest release the device has accepted: the one being rolled back."
+    },
+    "reason": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "algorithm": {
+      "type": "string",
+      "const": "ed25519"
+    },
+    "key_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$",
+      "description": "First 16 hex chars of SHA-256 over the raw 32-byte Ed25519 public key."
+    },
+    "signed_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "signature": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9+/]{86}==$",
+      "description": "Base64 of the 64-byte Ed25519 signature."
+    }
+  }
+}

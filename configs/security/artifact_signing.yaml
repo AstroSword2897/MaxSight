@@ -10,7 +10,7 @@
 # Never commit private keys. The private key lives in the build environment (e.g. AWS Secrets Manager
 # mounted as a file) and is passed by path through the environment variable named below.
 
-schema_version: "1.0.0"
+schema_version: "1.1.0"
 algorithm: ed25519
 contract: docs/contracts/schemas/artifact_signature.json
 
@@ -23,4 +23,6 @@ device:
     - current.ed25519.pub
     - next.ed25519.pub
   require_signature: true                      # an artifact without <artifact>.sig.json is refused
+  revoked_key_ids: []                          # compromised keys; refused even while their .pub file is shipped
+  minimum_release_number: 1                    # raise in an app update to block older models, even after a reinstall
   unsigned_allowed: []                         # explicit dev-only exceptions (repo-relative paths); keep empty in releases
