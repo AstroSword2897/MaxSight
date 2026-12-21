@@ -28,8 +28,25 @@ A row that says "Runs in CI" counts as proven only for a commit where that job i
 
 | Date | System | Python | Commit | Passed | Failed |
 |---|---|---|---|---|---|
+| 2026-12-21 | macOS, after the migration, clean install from the lock file | 3.15.3 | `7cd1add` | 1,551 | 0 |
+| 2026-12-21 | macOS, after the migration, clean install from the lock file | 3.13.3 | `7cd1add` | 1,548 | 0 |
 | 2026-12-21 | macOS, before the migration, workaround applied from outside the repository | 3.15.3 | `22d5bd9` | 1,516 | 0 |
 | 2026-12-20 | macOS, before the migration | 3.13 | `22d5bd9` | 1,516 | 0 |
+
+Python 3.13 has three fewer passes because three workaround tests apply to 3.15 only. In each run 12
+tests are expected failures. Benchmark tests are not part of the suite.
+
+The model server was also tested on macOS with a real, untrained T0 model and no access to Hugging
+Face: it loads the model, answers requests and rejects bad input.
+
+### Core ML export on Python 3.13
+
+| Model | Result with PyTorch 2.15 and coremltools 9.0 |
+|---|---|
+| SSDLite MobileNetV3, untrained, without box decoding | Converts, and the outputs match PyTorch |
+| Full T0 network | **Fails** while being traced. It fails in the same way on PyTorch 2.9.1, so the migration did not cause it |
+
+`coremltools` 9.0 was last tested by its authors with PyTorch 2.7 and warns about newer versions.
 
 ## Before the first paid GPU job
 
