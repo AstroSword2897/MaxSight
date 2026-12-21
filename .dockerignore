@@ -1,0 +1,12 @@
+# Send only what infra/sagemaker/Dockerfile copies.
+*
+!ml
+!app
+!configs
+!schemas
+!docs/contracts
+!requirements-lock
+!infra/sagemaker
+**/__pycache__
+**/*.pt
+**/*.pth

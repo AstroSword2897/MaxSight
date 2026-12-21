@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# SageMaker starts an endpoint container with the command "serve".
+# Each worker loads its own copy of the model, so the default is one.
+set -euo pipefail
+exec gunicorn --bind 0.0.0.0:8080 --workers "${MAXSIGHT_SERVER_WORKERS:-1}" --timeout 120 \
+  --access-logfile - "ml.infra.serve:create_app()"
