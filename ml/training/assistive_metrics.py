@@ -31,7 +31,7 @@ class AssistiveEvalAccumulator:
         self.level_total = 0
 
     def update(self, pred_urgency_logits: torch.Tensor, gt_scene_urgency: torch.Tensor) -> None:
-        """pred: [B, L] logits; gt: [B] integer scene urgency 0..L-1."""
+        """pred: [B, L] logits; gt: [B] integer scene urgency 0..L-1, or -1 when unlabelled."""
         if pred_urgency_logits.dim() != 2:
             return
         if gt_scene_urgency.dim() != 1:
@@ -41,15 +41,17 @@ class AssistiveEvalAccumulator:
             return
         pred = pred_urgency_logits[:b].argmax(dim=-1)
         gt = gt_scene_urgency[:b].long()
+        labelled = gt >= 0  # -1 means the image has no urgency label.
+        pred, gt = pred[labelled], gt[labelled]
         danger = gt >= 2
         if danger.any():
             self.hazard_total += int(danger.sum().item())
             self.hazard_hit += int((danger & (pred >= 2)).sum().item())
-        safe = gt <= 0
+        safe = gt == 0
         if safe.any():
             self.safe_total += int(safe.sum().item())
             self.false_alert += int((safe & (pred >= 2)).sum().item())
-        self.level_total += b
+        self.level_total += int(labelled.sum().item())
         self.correct_level += int((pred == gt).sum().item())
 
     def compute(self) -> dict:

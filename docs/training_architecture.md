@@ -13,7 +13,7 @@ Training is implemented in `ml/training/` and driven by ops scripts under `scrip
 
 ## Losses
 
-- **`ml/training/losses.py`:** Defines per-head losses (classification, box regression, objectness, urgency, distance, etc.) and combiners. Total loss is typically a weighted sum over heads.
+- **`ml/training/losses.py`:** Defines per-head losses (classification, box regression, objectness, urgency, distance, etc.) and combiners. The total is a weighted sum over heads. `HEAD_OUTPUT_KEYS` and `HEAD_TARGET_KEYS` map each head to its model output and dataset target; detection heads are first matched to objects (`ml/training/matching.py`). An unsupported head, a mismatched weight, or a missing output or target raises `LossContractError` and stops training. The train loop also stops on a training loss with no gradient, and skips a batch whose loss is not finite. Objectness is trained on `objectness_logits`, because the `objectness` probability saturates.
 - **`ml/training/head_losses.py`:** Head-specific loss helpers (e.g. for detection, therapy heads).
 - **`ml/training/task_balancing.py`:** Task balancing (e.g. GradNorm) to weight multiple tasks so no single task dominates. Used when training many heads jointly.
 - **`ml/training/matching.py`:** Label assignment for detection (e.g. Hungarian matcher) so targets are matched to predictions for loss computation.

@@ -3,13 +3,37 @@
 from __future__ import annotations
 
 import threading
+from typing import Any
 
 from ml.runtime_constants import (
+    CRITICAL_URGENCY_THRESHOLD,
+    THERAPY_DANGER_HOLD_S,
     THERAPY_MAX_PROMPTS_PER_MINUTE,
     THERAPY_MIN_GAP_BETWEEN_PROMPTS_S,
     THERAPY_UNCERTAINTY_SUPPRESS_THRESHOLD,
 )
 from ml.therapy.situation_understanding import SituationContext
+
+
+def _max_urgency(value: Any) -> float:
+    """Highest urgency in a number or tensor; 0 when there is none."""
+    if value is None:
+        return 0.0
+    if hasattr(value, "numel"):
+        return float(value.max().item()) if value.numel() else 0.0
+    return float(value)
+
+
+def has_danger(perception: dict[str, Any]) -> bool:
+    """True when any urgency signal in the perception dict is at danger level."""
+    levels = [_max_urgency(perception.get("urgency"))]
+    scores = perception.get("urgency_scores")
+    if scores is not None and hasattr(scores, "argmax") and scores.numel():
+        levels.append(_max_urgency(scores.argmax(dim=-1)))
+    detections = perception.get("detections") or perception.get("objects") or []
+    if isinstance(detections, list):
+        levels.extend(_max_urgency(d.get("urgency")) for d in detections if isinstance(d, dict))
+    return max(levels) >= CRITICAL_URGENCY_THRESHOLD
 
 
 class TherapySafetyLayer:
@@ -49,8 +73,15 @@ class TherapySafetyLayer:
         self.min_gap_s = min_gap_s
         self.disallowed_phrases = disallowed_phrases or self.DEFAULT_DISALLOWED_PHRASES
         self._last_prompt_time: float = -1e9
+        self._last_danger_time: float = -1e9
         self._prompts_this_minute: list[float] = []
         self._lock = threading.Lock()
+
+    def note_perception(self, perception: dict[str, Any], current_time: float) -> None:
+        """Remember when danger was last seen. Call for every frame, even when no prompt is planned."""
+        if has_danger(perception):
+            with self._lock:
+                self._last_danger_time = current_time
 
     def should_suppress(
         self,
@@ -67,6 +98,9 @@ class TherapySafetyLayer:
             Tuple of ``(suppress, reason)``. ``reason`` is empty when not suppressed.
         """
         with self._lock:
+            if current_time - self._last_danger_time < THERAPY_DANGER_HOLD_S:
+                return True, "danger_alert_active"
+
             uncertainty = float(context.uncertainty)
             if uncertainty > self.uncertainty_suppress_threshold:
                 return True, "uncertainty_above_threshold"

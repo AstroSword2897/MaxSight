@@ -290,6 +290,7 @@ def run_training(
         ema_decay=cfg_train.ema_decay,
         scheduler_type=cfg_train.scheduler_type,
         warmup_epochs=cfg_train.warmup_epochs,
+        min_lr=cfg_train.min_lr,
         learning_rate_backbone=cfg_train.learning_rate_backbone,
         learning_rate_head=cfg_train.learning_rate_head,
         num_classes=cfg_model.num_classes,

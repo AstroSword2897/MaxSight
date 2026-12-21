@@ -5,6 +5,8 @@ from enum import Enum
 
 import torch
 
+from ml.runtime_constants import NO_HAZARD_MESSAGE
+
 
 class PathDirection(Enum):
     """Safe navigation directions."""
@@ -41,26 +43,19 @@ class PathPlanner:
     def plan_path(
         self, detections: list[dict], target_direction: str | None = None
     ) -> PathSuggestion | None:
-        """Plan safe navigation path based on detected obstacles."""
+        """Suggest a direction from detected obstacles. None when nothing was detected: no evidence either way."""
         if not detections:
-            # No obstacles = clear path forward.
-            return PathSuggestion(
-                direction=PathDirection.FORWARD,
-                safety_score=1.0,
-                distance=5.0,  # Safe to proceed.
-                reasoning="Clear path ahead",
-            )
+            return None
 
         # Filter for hazards (high urgency, near objects)
         hazards = [d for d in detections if d.get("urgency", 0) >= 2 and d.get("distance", 2) <= 1]
 
         if not hazards:
-            # No immediate hazards = clear path.
             return PathSuggestion(
                 direction=PathDirection.FORWARD,
                 safety_score=0.9,
                 distance=3.0,
-                reasoning="No immediate hazards detected",
+                reasoning=NO_HAZARD_MESSAGE,
             )
 
         # Analyze obstacle positions.
@@ -93,14 +88,14 @@ class PathPlanner:
                     direction=PathDirection.LEFT,
                     safety_score=left_safety,
                     distance=2.0,
-                    reasoning="Obstacle ahead, safer path to the left",
+                    reasoning="Obstacle ahead, fewer obstacles detected on the left",
                 )
             elif right_safety > left_safety and right_safety >= self.safety_threshold:
                 return PathSuggestion(
                     direction=PathDirection.RIGHT,
                     safety_score=right_safety,
                     distance=2.0,
-                    reasoning="Obstacle ahead, safer path to the right",
+                    reasoning="Obstacle ahead, fewer obstacles detected on the right",
                 )
             else:
                 # Both sides have obstacles - suggest stopping.
@@ -119,7 +114,7 @@ class PathPlanner:
                     direction=PathDirection.RIGHT,
                     safety_score=right_safety,
                     distance=3.0,
-                    reasoning="Obstacles on left, clear path to the right",
+                    reasoning="Obstacles on left, none detected on the right",
                 )
 
         elif right_obstacles and not left_obstacles:
@@ -130,7 +125,7 @@ class PathPlanner:
                     direction=PathDirection.LEFT,
                     safety_score=left_safety,
                     distance=3.0,
-                    reasoning="Obstacles on right, clear path to the left",
+                    reasoning="Obstacles on right, none detected on the left",
                 )
 
         elif left_obstacles and right_obstacles:
@@ -141,7 +136,7 @@ class PathPlanner:
                     direction=PathDirection.FORWARD,
                     safety_score=center_safety,
                     distance=2.0,
-                    reasoning="Obstacles on sides, center path is clear",
+                    reasoning="Obstacles on both sides, none detected ahead",
                 )
             else:
                 return PathSuggestion(
@@ -156,7 +151,7 @@ class PathPlanner:
             direction=PathDirection.FORWARD,
             safety_score=0.6,
             distance=1.0,
-            reasoning="Path available with minor obstacles",
+            reasoning="Obstacle nearby, position unknown",
         )
 
     def _calculate_direction_safety(self, obstacles: list[dict], direction: str) -> float:
@@ -186,11 +181,11 @@ class PathPlanner:
         path = self.plan_path(detections)
 
         if path is None:
-            return "Unable to determine safe path"
+            return NO_HAZARD_MESSAGE
 
         if verbosity == "brief":
             if path.direction == PathDirection.FORWARD:
-                return "Clear path ahead"
+                return path.reasoning
             elif path.direction == PathDirection.LEFT:
                 return "Move left"
             elif path.direction == PathDirection.RIGHT:
@@ -200,11 +195,11 @@ class PathPlanner:
 
         elif verbosity == "normal":
             if path.direction == PathDirection.FORWARD:
-                return f"Clear path ahead ({path.distance:.1f}m safe)"
+                return path.reasoning
             elif path.direction == PathDirection.LEFT:
-                return f"Safer path to the left ({path.distance:.1f}m)"
+                return "Fewer obstacles detected on the left"
             elif path.direction == PathDirection.RIGHT:
-                return f"Safer path to the right ({path.distance:.1f}m)"
+                return "Fewer obstacles detected on the right"
             else:
                 return "Obstacles detected, proceed with caution"
 

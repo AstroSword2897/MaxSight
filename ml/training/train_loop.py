@@ -4,15 +4,8 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import (
-    CosineAnnealingLR,
-    OneCycleLR,
-    CosineAnnealingWarmRestarts,
-    SequentialLR,
-    LinearLR,
-    ConstantLR
-)
-from typing import Callable, Dict, Optional, Any, Tuple, List
+from contextlib import contextmanager, nullcontext
+from typing import Callable, Dict, Iterator, Optional, Any, Tuple, List
 from itertools import zip_longest
 from pathlib import Path
 import csv
@@ -49,7 +42,9 @@ except ImportError:
 
 from ml.training.observability import DEFAULT_MAX_SKIPPED_BATCH_RATIO
 from ml.training.assistive_metrics import AssistiveEvalAccumulator
+from ml.training.losses import LossContractError
 from ml.training.metrics import DetectionMetrics
+from ml.training.optim import build_param_groups, build_scheduler, is_backbone
 
 # GradNorm integration (optional)
 try:
@@ -68,6 +63,25 @@ VALIDATION_CONFIDENCE_THRESHOLD = 0.3
 DETECTION_SUMMARY_KEYS = (
     "map", "map_50", "map_75", "precision", "recall", "f1", "num_classes_evaluated",
 )
+
+
+def _split_loss_result(result: Any) -> Tuple[Any, Dict[str, Any]]:
+    """Total and per-head losses from a loss module: a dict, a tensor, or a (total, dict) pair.
+
+    The total of a pair is its first item. GradNorm's dict holds only a float copy of the total for
+    logging, and training on that copy gave every GradNorm tier no gradient.
+    """
+    if torch.is_tensor(result):
+        return result, {'total_loss': result}
+    if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], dict):
+        return result[0], {'total_loss': result[0], **result[1]}
+    if not isinstance(result, dict):
+        raise LossContractError(
+            f"The loss returned {type(result).__name__}; expected a dict, a tensor or (tensor, dict)."
+        )
+    if 'total_loss' not in result:
+        raise LossContractError(f"The loss result has no 'total_loss'; keys: {sorted(result)}")
+    return result['total_loss'], result
 
 
 def set_seed(seed: int = 42) -> None:
@@ -139,7 +153,11 @@ def parse_batch(batch: Any) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
 
 
 class EMA:
-    """Exponential Moving Average with bias correction. Maintains shadow copies of model parameters with exponential moving average. Provides bias correction for early training steps."""
+    """Exponential moving average of every model parameter, with bias correction for early steps.
+
+    Frozen layers are tracked too, so they are averaged correctly once they are unfrozen. The averaged copy
+    is independent of the model: applying or restoring weights never changes it.
+    """
     
     def __init__(self, model: nn.Module, decay: float = 0.9999, total_steps: int = 10000):
         """Initialize EMA. Arguments: model: Model to track decay: EMA decay factor total_steps: Total training steps for bias correction."""
@@ -151,8 +169,7 @@ class EMA:
         
         # Initialize shadow parameters.
         for name, param in model.named_parameters():
-            if param.requires_grad:
-                self.shadow[name] = param.data.clone()
+            self.shadow[name] = param.data.clone()
     
     def update(self, model: nn.Module) -> None:
         """Update shadow parameters with bias correction."""
@@ -160,23 +177,32 @@ class EMA:
         effective_decay = min(self.decay, (1 + self.global_step) / (10 + self.global_step))
         
         for name, param in model.named_parameters():
-            if param.requires_grad and name in self.shadow:
+            if name in self.shadow:
                 self.shadow[name] = effective_decay * self.shadow[name] + (1 - effective_decay) * param.data
     
     def apply_shadow(self, model: nn.Module) -> None:
         """Apply shadow parameters to model."""
         for name, param in model.named_parameters():
-            if param.requires_grad and name in self.shadow:
+            if name in self.shadow:
                 self.backup[name] = param.data.clone()
-                param.data = self.shadow[name]
+                param.data.copy_(self.shadow[name])
     
     def restore(self, model: nn.Module) -> None:
         """Restore original parameters from backup."""
         for name, param in model.named_parameters():
-            if param.requires_grad and name in self.backup:
+            if name in self.backup:
                 param.data.copy_(self.backup[name])
         # Clear backup after restore.
         self.backup.clear()
+
+    @contextmanager
+    def applied(self, model: nn.Module) -> Iterator[None]:
+        """Use the averaged weights inside the block; the raw weights always come back."""
+        self.apply_shadow(model)
+        try:
+            yield
+        finally:
+            self.restore(model)
     
     def state_dict(self) -> Dict[str, Any]:
         """Return state dict for checkpointing."""
@@ -258,6 +284,7 @@ class ProductionTrainLoop:
         ema_decay: float = 0.9999,
         scheduler_type: str = 'cosine',  # 'cosine', 'onecycle', 'cosine_restarts'
         warmup_epochs: int = 5,
+        min_lr: Optional[float] = None,  # Final learning rate; defaults to learning_rate * 0.001.
         learning_rate_backbone: Optional[float] = None,  # If set with learning_rate_head, use for param_groups.
         learning_rate_head: Optional[float] = None,
         num_classes: int = 80,  # For DetectionMetrics.
@@ -413,86 +440,30 @@ class ProductionTrainLoop:
             if not param.requires_grad:
                 continue
             # Identify backbone vs head parameters.
-            if any(bb_name in name for bb_name in ['backbone', 'resnet', 'conv1', 'bn1', 'layer1', 'layer2', 'layer3', 'layer4']):
+            if is_backbone(name):
                 self.backbone_params.append(param)
             else:
                 self.head_params.append(param)
         self._initialize_gradnorm()
         
-        lr_backbone = learning_rate_backbone if learning_rate_backbone is not None else learning_rate * 0.1
-        lr_head = learning_rate_head if learning_rate_head is not None else learning_rate
+        self._lr_backbone = learning_rate_backbone if learning_rate_backbone is not None else learning_rate * 0.1
+        self._lr_head = learning_rate_head if learning_rate_head is not None else learning_rate
+        self._min_lr = min_lr if min_lr is not None else learning_rate * 0.001
         if self.freeze_backbone and self.freeze_backbone_epochs > 0:
-            # Freeze backbone initially.
             self._freeze_backbone()
-            param_groups = [
-                {'params': self.head_params, 'lr': lr_head}
-            ]
-        else:
-            param_groups = [
-                {'params': self.backbone_params, 'lr': lr_backbone},
-                {'params': self.head_params, 'lr': lr_head}
-            ]
-        
-        self.optimizer = AdamW(param_groups, weight_decay=weight_decay)
-        
+        self.optimizer = self._build_optimizer()
+
         # Stability manager for auto-adjustment during training.
         self.stability_manager = None  # Will be initialized after scheduler.
         
-        # Scheduler - Use official PyTorch schedulers.
-        total_steps = len(train_loader) * num_epochs
-        warmup_steps = warmup_epochs * len(train_loader) if warmup_epochs > 0 else 0
-        
-        # Ensure warmup doesn't exceed total steps.
-        if warmup_steps >= total_steps:
+        # Every schedule is stepped once per optimizer step, so its length counts optimizer steps, not batches.
+        self._steps_per_epoch = max(1, math.ceil(len(train_loader) / max(1, gradient_accumulation_steps)))
+        total_steps = self._steps_per_epoch * num_epochs
+        if warmup_epochs >= num_epochs:
+            self.logger.warning("Warmup (%d epochs) covers all %d epochs, disabling it", warmup_epochs, num_epochs)
             warmup_epochs = 0
-            warmup_steps = 0
-            self.logger.warning(f"Warmup steps ({warmup_steps}) >= total steps, disabling warmup")
-        
-        if scheduler_type == 'onecycle':
-            self.scheduler = OneCycleLR(
-                self.optimizer,
-                max_lr=learning_rate,
-                total_steps=total_steps,
-                pct_start=0.3,
-                anneal_strategy='cos'
-            )
-        elif scheduler_type == 'cosine_restarts':
-            self.scheduler = CosineAnnealingWarmRestarts(
-                self.optimizer,
-                T_0=len(train_loader) * 10,  # Restart every 10 epochs.
-                T_mult=2,
-                eta_min=learning_rate * 0.001
-            )
-        elif scheduler_type == 'cosine':
-            if warmup_steps > 0:
-                # Warmup + Cosine.
-                warmup_scheduler = LinearLR(
-                    self.optimizer,
-                    start_factor=0.1,
-                    end_factor=1.0,
-                    total_iters=warmup_steps
-                )
-                cosine_steps = max(1, total_steps - warmup_steps)
-                cosine_scheduler = CosineAnnealingLR(
-                    self.optimizer,
-                    T_max=cosine_steps,
-                    eta_min=learning_rate * 0.001  # Lower min LR for finer convergence and lower final loss.
-                )
-                self.scheduler = SequentialLR(
-                    self.optimizer,
-                    schedulers=[warmup_scheduler, cosine_scheduler],
-                    milestones=[warmup_steps]
-                )
-            else:
-                self.scheduler = CosineAnnealingLR(
-                    self.optimizer,
-                    T_max=max(1, total_steps),
-                    eta_min=learning_rate * 0.001  # Lower min LR for finer convergence.
-                )
-        else:
-            # Default: constant LR.
-            self.scheduler = ConstantLR(self.optimizer, factor=1.0)
-        
+        self.scheduler = self._build_scheduler(num_epochs, warmup_epochs)
+
         # EMA with bias correction.
         self.ema = EMA(model, decay=ema_decay, total_steps=total_steps) if ema_decay > 0 else None
         
@@ -545,12 +516,30 @@ class ProductionTrainLoop:
                 self.logger.error(f"Failed to load checkpoint {resume_from}: {e}")
                 raise
     
+    def _build_optimizer(self) -> AdamW:
+        """AdamW over the trainable parameters, grouped by learning rate and weight decay."""
+        groups = build_param_groups(
+            self.model, lr_backbone=self._lr_backbone, lr_head=self._lr_head, weight_decay=self.weight_decay
+        )
+        return AdamW(groups, weight_decay=self.weight_decay)
+
+    def _build_scheduler(self, epochs: int, warmup_epochs: int) -> Any:
+        """The configured schedule over ``epochs`` epochs."""
+        return build_scheduler(
+            self.optimizer,
+            self.scheduler_type,
+            total_steps=self._steps_per_epoch * epochs,
+            warmup_steps=self._steps_per_epoch * warmup_epochs,
+            min_lr=self._min_lr,
+            restart_steps=self._steps_per_epoch * 10,
+        )
+
     def _freeze_backbone(self) -> None:
         """Freeze backbone parameters safely using isinstance checks."""
         frozen_count = 0
         for name, module in self.model.named_modules():
             # Detect backbone module for separate learning rate or freezing.
-            if any(bb_name in name for bb_name in ['backbone', 'resnet', 'conv1', 'bn1', 'layer1', 'layer2', 'layer3', 'layer4']):
+            if is_backbone(name):
                 for param in module.parameters():
                     param.requires_grad = False
                     frozen_count += 1
@@ -576,13 +565,15 @@ class ProductionTrainLoop:
             return
         if isinstance(self.loss_fn, GradNormMultiHeadLoss):
             self.gradnorm_loss = self.loss_fn
+            if self.gradnorm_loss.shared_params is None and self.backbone_params:
+                self.gradnorm_loss.set_shared_params(list(self.backbone_params))
             self.logger.info("Using provided GradNormMultiHeadLoss.")
             return
         if isinstance(self.loss_fn, nn.Module) and hasattr(self.loss_fn, "loss_functions"):
             head_losses = getattr(self.loss_fn, "loss_functions", {})
-            if isinstance(head_losses, dict) and head_losses:
+            if isinstance(head_losses, (dict, nn.ModuleDict)) and len(head_losses) > 0:
                 self.gradnorm_loss = GradNormMultiHeadLoss(
-                    head_losses=head_losses,
+                    head_losses=dict(head_losses.items()),
                     shared_params=list(self.backbone_params) if self.backbone_params else None,
                     alpha=self._gradnorm_alpha,
                     update_interval=self._gradnorm_update_interval,
@@ -610,7 +601,7 @@ class ProductionTrainLoop:
         """Unfreeze backbone parameters."""
         unfrozen_count = 0
         for name, module in self.model.named_modules():
-            if any(bb_name in name for bb_name in ['backbone', 'resnet', 'conv1', 'bn1', 'layer1', 'layer2', 'layer3', 'layer4']):
+            if is_backbone(name):
                 for param in module.parameters():
                     param.requires_grad = True
                     unfrozen_count += 1
@@ -662,56 +653,31 @@ class ProductionTrainLoop:
         outputs: Dict[str, torch.Tensor],
         targets: Dict[str, torch.Tensor],
         is_training: bool = True,
-    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-        """Compute multi-head loss with safe .get() defaults."""
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
+        """Return the total loss tensor and the per-head losses.
+
+        Raises LossContractError when there is no usable loss or, in training, when the total has no
+        gradient. Substituting a zero or a tiny stand-in term here reports a loss and learns nothing.
+        """
         if self.use_gradnorm and self.gradnorm_loss is not None and is_training:
-            total_loss, loss_dict = self.gradnorm_loss(outputs, targets, model=self.model)
-            if 'total_loss' not in loss_dict:
-                loss_dict['total_loss'] = total_loss.item() if torch.is_tensor(total_loss) else total_loss
+            result = self.gradnorm_loss(outputs, targets, model=self.model)
             if self.global_step % 100 == 0:
                 task_weights = getattr(self.gradnorm_loss, 'task_weights', None)
                 if task_weights is not None:
                     self.logger.debug(f"GradNorm task weights: {task_weights}")
         elif self.loss_fn is not None:
-            # Standard loss computation.
-            loss_result = self.loss_fn(outputs, targets)
-            
-            # Handle both dict and tensor returns.
-            if isinstance(loss_result, dict):
-                loss_dict = loss_result
-            elif torch.is_tensor(loss_result):
-                loss_dict = {'total_loss': loss_result}
-            else:
-                # Try tuple (loss, dict) format.
-                if isinstance(loss_result, tuple) and len(loss_result) == 2:
-                    total_loss_val, loss_dict = loss_result
-                    if 'total_loss' not in loss_dict:
-                        loss_dict['total_loss'] = total_loss_val
-                else:
-                    loss_dict = {'total_loss': torch.tensor(0.0, device=self.device)}
+            result = self.loss_fn(outputs, targets)
         else:
-            if is_training and self.loss_fn is None:
-                self.logger.warning(
-                    "No loss function provided! Training with zero loss. "
-                    "For T5's 15-head architecture, provide MultiHeadLoss or GradNormMultiHeadLoss."
-                )
-            loss_dict = {
-                'total_loss': torch.tensor(0.0, device=self.device),
-                'classification_loss': torch.tensor(0.0, device=self.device),
-                'localization_loss': torch.tensor(0.0, device=self.device),
-                'objectness_loss': torch.tensor(0.0, device=self.device)
-            }
-        
-        # Safe access with defaults.
-        total_loss = loss_dict.get('total_loss', torch.tensor(0.0, device=self.device))
+            raise LossContractError(
+                "No loss function configured. Provide MultiHeadLoss or GradNormMultiHeadLoss."
+            )
+        total_loss, loss_dict = _split_loss_result(result)
         if not torch.is_tensor(total_loss):
-            total_loss = torch.tensor(total_loss, device=self.device)
-        if not total_loss.requires_grad and outputs:
-            for v in outputs.values():
-                if torch.is_tensor(v) and v.requires_grad and v.numel() > 0:
-                    total_loss = total_loss + 1e-8 * v.pow(2).mean()
-                    break
-        
+            total_loss = torch.tensor(float(total_loss), device=self.device)
+        if is_training and torch.is_grad_enabled() and not total_loss.requires_grad:
+            raise LossContractError(
+                "The training loss has no gradient: it does not depend on any trainable model output."
+            )
         return total_loss, loss_dict
     
     def _step_optimizer(self) -> None:
@@ -873,8 +839,15 @@ class ProductionTrainLoop:
                     outputs = self.model(images)
                     loss, loss_dict = self.compute_multihead_loss(outputs, targets, is_training=True)
                     loss = loss / self.gradient_accumulation_steps
+            except LossContractError:
+                raise  # Every batch would fail the same way.
             except Exception as e:
                 self.logger.error(f"Forward pass failed at batch {batch_idx}: {e}")
+                skipped_batches += 1
+                continue
+            
+            if not torch.isfinite(loss):
+                self.logger.error(f"Loss is {loss.item()} at batch {batch_idx}; skipping the update")
                 skipped_batches += 1
                 continue
             
@@ -904,9 +877,7 @@ class ProductionTrainLoop:
                     skipped_batches += 1
                     continue
                 
-                # Step scheduler if per-step.
-                if isinstance(self.scheduler, (OneCycleLR, SequentialLR)):
-                    self.scheduler.step()
+                self.scheduler.step()
                 
                 # Update EMA.
                 if self.ema is not None:
@@ -967,15 +938,17 @@ class ProductionTrainLoop:
             )
 
     def validate(self, epoch: int, use_ema: bool = True) -> Dict[str, float]:
-        """Validate model with DetectionMetrics integration."""
+        """Validate the averaged weights (when available), then put the raw weights back."""
+        averaged = self.ema.applied(self.model) if use_ema and self.ema is not None else nullcontext()
+        with averaged:
+            return self._run_validation()
+
+    def _run_validation(self) -> Dict[str, float]:
+        """Validate the model as it is, with DetectionMetrics integration."""
         self.model.eval()
         total_loss = 0.0
         num_batches = 0
-        
-        # Apply EMA weights if available.
-        if use_ema and self.ema is not None:
-            self.ema.apply_shadow(self.model)
-        
+
         # Reset metrics.
         self.detection_metrics.reset()
         self.assistive_eval.reset()
@@ -1035,14 +1008,11 @@ class ProductionTrainLoop:
                                 batch_idx,
                                 e,
                             )
+                except LossContractError:
+                    raise  # Every batch would fail the same way.
                 except Exception as e:
                     self.logger.error(f"Validation failed at batch {batch_idx}: {e}")
                     continue
-        
-        # Restore original weights if EMA was used.
-        if use_ema and self.ema is not None:
-            self.ema.restore(self.model)
-            self.ema.backup.clear()
         
         # Handle NaN/Inf and empty validation sets to avoid invalid metrics.
         if num_batches == 0:
@@ -1194,8 +1164,9 @@ class ProductionTrainLoop:
             best_checkpoint_path = self.checkpoint_dir / 'best_model.pt'
             assert best_checkpoint_path.name == "best_model.pt", "Best checkpoint name must remain stable for deployment."
             try:
-                write_atomic_torch(best_checkpoint_path, checkpoint)
-                content_hash = checkpoint_content_hash(checkpoint["model_state_dict"])
+                best_checkpoint = self._with_validated_weights(checkpoint)
+                write_atomic_torch(best_checkpoint_path, best_checkpoint)
+                content_hash = checkpoint_content_hash(best_checkpoint["model_state_dict"])
                 self._write_reproducibility_manifest(
                     self.seed,
                     extra={
@@ -1235,6 +1206,16 @@ class ProductionTrainLoop:
         except Exception:
             pass
     
+    def _with_validated_weights(self, checkpoint: Dict[str, Any]) -> Dict[str, Any]:
+        """The checkpoint with the averaged weights that validation scored as its model weights.
+
+        The raw weights are kept as ``raw_model_state_dict`` so that training can resume from them.
+        """
+        if self.ema is None:
+            return checkpoint
+        raw = checkpoint["model_state_dict"]
+        return {**checkpoint, "model_state_dict": {**raw, **self.ema.shadow}, "raw_model_state_dict": raw}
+
     def _load_checkpoint(self, checkpoint_path: str, model_only: bool = False) -> bool:
         """Load checkpoint and resume training. If model_only=True, load only model + epoch (and best/history); use current optimizer/scheduler (e.g. new LRs).
 
@@ -1253,6 +1234,8 @@ class ProductionTrainLoop:
             raise
         try:
             state = checkpoint['model_state_dict']
+            if not model_only:  # A full resume continues from the raw weights the optimizer state belongs to.
+                state = checkpoint.get('raw_model_state_dict', state)
             result = self.model.load_state_dict(state, strict=False)
             if result.missing_keys or result.unexpected_keys:
                 self.logger.warning(
@@ -1414,63 +1397,17 @@ class ProductionTrainLoop:
                 if self.freeze_backbone_epochs > 0 and epoch == self.freeze_backbone_epochs:
                     self._unfreeze_backbone()
                     
-                    # Preserve optimizer state when recreating.
-                    old_optimizer_state = self.optimizer.state_dict() if self.optimizer else None
-                    
-                    # Recreate optimizer with all parameters.
-                    param_groups = [
-                        {'params': self.backbone_params, 'lr': self.learning_rate * 0.1},
-                        {'params': self.head_params, 'lr': self.learning_rate}
-                    ]
-                    self.optimizer = AdamW(param_groups, weight_decay=self.weight_decay)
-                    
-                    # Transfer optimizer state (momentum, Adam buffers) for matching parameters.
-                    if old_optimizer_state:
-                        try:
-                            # Map old param IDs to new param IDs.
-                            old_state = old_optimizer_state.get('state', {})
-                            new_state = {}
-                            
-                            # Create mapping from parameter IDs.
-                            old_param_id_map = {}
-                            for group_idx, group in enumerate(old_optimizer_state.get('param_groups', [])):
-                                for param_idx, param_id in enumerate(group.get('params', [])):
-                                    old_param_id_map[param_id] = (group_idx, param_idx)
-                            
-                            # Transfer state for matching parameters.
-                            for new_group_idx, new_group in enumerate(self.optimizer.param_groups):
-                                for new_param_idx, new_param in enumerate(new_group['params']):
-                                    # Find matching old parameter. Simplified; full impl would match state dict by parameter name.
-                                    if new_param_idx < len(old_optimizer_state.get('param_groups', [{}])[0].get('params', [])):
-                                        old_param_id = old_optimizer_state['param_groups'][0]['params'][new_param_idx]
-                                        if old_param_id in old_state:
-                                            new_param_id = id(new_param)
-                                            new_state[new_param_id] = old_state[old_param_id]
-                            
-                            if new_state:
-                                self.optimizer.state = new_state
-                                self.logger.info("Preserved optimizer state when unfreezing backbone")
-                        except Exception as e:
-                            self.logger.warning(f"Could not preserve optimizer state: {e}. Continuing with fresh optimizer.")
-                    
-                    # Recreate scheduler.
-                    total_steps = len(self.train_loader) * (self.num_epochs - epoch)
-                    if self.scheduler_type == 'cosine':
-                        self.scheduler = CosineAnnealingLR(
-                            self.optimizer,
-                            T_max=total_steps,
-                            eta_min=self.learning_rate * 0.01
-                        )
-                    elif self.scheduler_type == 'onecycle':
-                        # OneCycleLR needs to be recreated with new optimizer.
-                        self.scheduler = OneCycleLR(
-                            self.optimizer,
-                            max_lr=self.learning_rate,
-                            total_steps=total_steps,
-                            pct_start=0.3
-                        )
-                    # Note: Other schedulers will continue with existing state.
-                
+                    # Layers that were already training keep their optimizer history.
+                    old_state = dict(self.optimizer.state)
+                    self.optimizer = self._build_optimizer()
+                    for group in self.optimizer.param_groups:
+                        for param in group['params']:
+                            if param in old_state:
+                                self.optimizer.state[param] = old_state[param]
+                    self.scheduler = self._build_scheduler(self.num_epochs - epoch, warmup_epochs=0)
+                    self.stability_manager.optimizer = self.optimizer
+                    self.stability_manager.scheduler = self.scheduler
+
                 # Train.
                 train_metrics = self.train_epoch(epoch)
                 train_loss = train_metrics['loss']
@@ -1479,10 +1416,6 @@ class ProductionTrainLoop:
                 skipped_batches = int(train_metrics.get('skipped_batches', 0))
                 self.history['train_loss'].append(train_loss)
                 
-                # OneCycleLR and SequentialLR step per-batch in train_epoch(); others step here.
-                if not isinstance(self.scheduler, (OneCycleLR, SequentialLR)):
-                    self.scheduler.step()
-                    self.logger.debug(f"Scheduler stepped (per-epoch). New LR: {self.optimizer.param_groups[0]['lr']:.6f}")
                 
                 current_lr = self.optimizer.param_groups[0]['lr']
                 self.history['learning_rates'].append(current_lr)

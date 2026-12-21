@@ -11,6 +11,7 @@ import torch
 from PIL import Image
 from torch.utils.data import Dataset
 
+from ml.data.sample_contract import scene_urgency
 from ml.data.temporal_clip_targets import TemporalClipTargets, derive_temporal_clip_targets
 from ml.data.video_manifest import validate_manifest_v1
 from ml.models.maxsight_cnn import COCO_CLASSES
@@ -119,7 +120,6 @@ class VideoClipManifestDataset(Dataset):
                     "box": box,
                     "class": self._segment_to_class_idx(seg),
                     "distance": dz,
-                    "urgency": 0,
                 }
             )
         return objects[: self.max_objects]
@@ -161,7 +161,7 @@ class VideoClipManifestDataset(Dataset):
             labels[i] = obj["class"]
             boxes[i] = torch.tensor(obj["box"], dtype=torch.float32)
             distance[i] = obj["distance"]
-        urgency = 0 if not objects else max(o.get("urgency", 0) for o in objects)
+        urgency = scene_urgency(clip.get("urgency"), [o.get("urgency") for o in objects])
 
         segs = clip.get("frames_segments")
         if isinstance(segs, list):

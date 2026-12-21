@@ -111,6 +111,7 @@ class TherapyEngine:
         current_time: float | None = None,
     ) -> list[TherapeuticAction]:
         t = current_time if current_time is not None else time.time()
+        self.safety.note_perception(perception, t)
         context = self.situation_layer.compute(perception)
         self.memory.update_stress(context.environment_stress_level)
         self._last_context = context

@@ -27,6 +27,7 @@ from ml.data.gold.schema import (
     LABEL_SPACE_ACCESSIBILITY_622,
     validate_meta,
 )
+from ml.data.sample_contract import scene_urgency
 from ml.models.maxsight_cnn import COCO_CLASSES
 from ml.utils.preprocessing import ImagePreprocessor
 
@@ -307,17 +308,16 @@ class GoldManifestDataset(Dataset):
                 dz, _ = object_distance_and_urgency(cx, cy, bw, bh, cat, _GOLD_ASSISTIVE_SPEC)
                 distance[i] = dz
 
-        scene_urgency = int(record.get("scene_urgency", meta.get("urgency", 0)))
         object_urgencies = record.get("object_urgencies")
-        if isinstance(object_urgencies, list) and object_urgencies:
-            for i in range(num_objs):
-                scene_urgency = max(scene_urgency, int(object_urgencies[i]))
+        if not isinstance(object_urgencies, list):
+            object_urgencies = [None] * num_objs
+        urgency = scene_urgency(record.get("scene_urgency", meta.get("urgency")), object_urgencies[:num_objs])
 
         return {
             "images": image_tensor,
             "labels": labels,
             "boxes": boxes,
-            "urgency": torch.tensor(scene_urgency, dtype=torch.long),
+            "urgency": torch.tensor(urgency, dtype=torch.long),
             "distance": distance,
             "num_objects": torch.tensor(num_objs, dtype=torch.long),
             "lighting": lighting,

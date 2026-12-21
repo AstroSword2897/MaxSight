@@ -156,7 +156,7 @@ def _high_stress_perception(**overrides: Any) -> dict[str, Any]:
         "uncertainty": 0.4,
         "navigation_difficulty": 1.0,
         "audio_environment": 1.0,
-        "urgency": 3.0,
+        "urgency": 2.0,  # below danger: prompts are held at 3 (tests/unit/test_therapy_danger_hold.py)
         "temporal_consistency": 0.4,
     }
     base.update(overrides)

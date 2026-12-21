@@ -2,6 +2,8 @@
 
 import torch
 
+from ml.runtime_constants import NO_HAZARD_MESSAGE
+
 
 class DescriptionGenerator:
     """Generates natural language descriptions from model outputs."""
@@ -308,7 +310,7 @@ class DescriptionGenerator:
     ) -> str:
         """Generate navigation guidance with path suggestions."""
         if not detections:
-            return "Clear path ahead"
+            return NO_HAZARD_MESSAGE
 
         # Filter for obstacles (high urgency, near objects) Handle distance as either int (zone) or string (name)
         obstacles = []
@@ -323,7 +325,7 @@ class DescriptionGenerator:
                 obstacles.append(d)
 
         if not obstacles:
-            return "Clear path ahead"
+            return NO_HAZARD_MESSAGE
 
         # Analyze obstacle positions.
         left_obstacles = []
@@ -351,7 +353,7 @@ class DescriptionGenerator:
         elif left_obstacles and right_obstacles:
             return "Obstacles on both sides, proceed with caution"
         else:
-            return "Path clear with minor obstacles"
+            return "Obstacle nearby, position unknown"
 
     def generate_hazard_alert(
         self, class_name: str, box: torch.Tensor, distance_zone: int, urgency: int

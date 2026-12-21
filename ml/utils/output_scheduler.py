@@ -11,6 +11,7 @@ from ml.runtime_constants import (
     ALERTS_PER_MINUTE_CAP,
     CRITICAL_URGENCY_THRESHOLD,
     MIN_CHANNEL_INTERVAL_S,
+    NO_HAZARD_MESSAGE,
 )
 
 try:
@@ -81,6 +82,7 @@ class CrossModalScheduler:
         self.last_output_by_channel: dict[OutputChannel, float] = {}
         self.min_channel_interval = MIN_CHANNEL_INTERVAL_S
         self.output_history: list[ScheduledOutput] = []
+        self._capped_output_times: list[float] = []  # non-danger outputs in the last minute (SG-08)
         # Track previous outputs for smooth audio transitions (Sprint 3 Day 22)
         self.previous_outputs: dict[str, ScheduledOutput] = {}
         # Sound processing (Sprint 3 Day 26)
@@ -121,11 +123,7 @@ class CrossModalScheduler:
             d for d in normal_detections if d.get("priority", 0) >= priority_threshold
         ]
 
-        # Combine critical and filtered normal detections.
-        filtered_detections = critical_detections + filtered_normal
-
-        # Sort by priority (highest first)
-        filtered_detections.sort(key=lambda x: x.get("priority", 0), reverse=True)
+        filtered_normal.sort(key=lambda x: x.get("priority", 0), reverse=True)
 
         # Limit outputs per frame (SG-08); critical always included.
         max_outputs = self._get_max_outputs()
@@ -133,17 +131,24 @@ class CrossModalScheduler:
         n_critical = len(critical_detections)
         n_normal_cap = max(0, max_per_frame - n_critical)
         limited_normal = filtered_normal[:n_normal_cap]
+        critical_detections.sort(key=lambda x: x.get("priority", 0), reverse=True)
         filtered_detections = critical_detections + limited_normal
-        filtered_detections.sort(key=lambda x: x.get("priority", 0), reverse=True)
 
         # Schedule each detection. Channels, timing, and descriptions.
         for det in filtered_detections:
+            critical = det.get("urgency", 0) >= CRITICAL_URGENCY_THRESHOLD
+            if not critical and self._remaining_minute_budget(timestamp) == 0:
+                continue
             output = self._create_output_for_detection(det, model_outputs, timestamp)
             if output:
                 scheduled.append(output)
                 self.last_output_time[det.get("class_name", "unknown")] = timestamp
+                if not critical:
+                    self._capped_output_times.append(timestamp)
 
         scene_outputs = self._create_scene_outputs(model_outputs, detections, timestamp)
+        scene_outputs = scene_outputs[: self._remaining_minute_budget(timestamp)]
+        self._capped_output_times.extend([timestamp] * len(scene_outputs))
         scheduled.extend(scene_outputs)
 
         # Store history. WHY: Enables analysis of information patterns and supports future improvements.
@@ -152,6 +157,12 @@ class CrossModalScheduler:
             self.output_history = self.output_history[-100:]
 
         return scheduled
+
+    def _remaining_minute_budget(self, timestamp: float) -> int:
+        """How many more non-danger outputs may be sent within the last minute (SG-08)."""
+        cutoff = timestamp - 60.0
+        self._capped_output_times = [t for t in self._capped_output_times if t > cutoff]
+        return max(0, ALERTS_PER_MINUTE_CAP - len(self._capped_output_times))
 
     def _get_priority_threshold(self) -> int:
         """Get priority threshold based on alert frequency."""
@@ -181,7 +192,7 @@ class CrossModalScheduler:
         channel = self._select_channel(priority, urgency)
 
         # Check rate limiting (including cross-channel)
-        if self._should_suppress(class_name, timestamp, priority, channel):
+        if self._should_suppress(class_name, timestamp, priority, channel, urgency):
             return None
 
         # Calculate intensity based on priority and findability.
@@ -273,9 +284,17 @@ class CrossModalScheduler:
         return output
 
     def _should_suppress(
-        self, class_name: str, timestamp: float, priority: int, channel: OutputChannel | None = None
+        self,
+        class_name: str,
+        timestamp: float,
+        priority: int,
+        channel: OutputChannel | None = None,
+        urgency: int = 0,
     ) -> bool:
-        """Check if output should be suppressed due to rate limiting."""
+        """Check if output should be suppressed due to rate limiting. Danger never is (SG-07)."""
+        if urgency >= CRITICAL_URGENCY_THRESHOLD:
+            return False
+
         # Emergency alerts (priority >= 90) always go through.
         if priority >= 90:
             return False
@@ -427,7 +446,7 @@ class CrossModalScheduler:
         # Navigation guidance (if detections available)
         if detections:
             nav_guidance = desc_gen.generate_navigation_guidance(detections)
-            if nav_guidance != "Clear path ahead" or self.config.verbosity == "detailed":
+            if nav_guidance != NO_HAZARD_MESSAGE or self.config.verbosity == "detailed":
                 outputs.append(
                     ScheduledOutput(
                         channel=self.config.preferred_channel,

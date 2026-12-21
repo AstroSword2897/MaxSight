@@ -3,6 +3,8 @@
 import hashlib
 from typing import Any
 
+from ml.runtime_constants import CRITICAL_URGENCY_THRESHOLD
+
 
 def _object_id(det: dict[str, Any]) -> str:
     """Stable key: class + bbox hash."""
@@ -21,7 +23,7 @@ def _object_id(det: dict[str, Any]) -> str:
 
 
 class AlertCooldownFilter:
-    """Filter out detections that were alerted in the last cooldown_frames frames."""
+    """Filter out detections alerted in the last cooldown_frames frames. Danger is never held back (SG-07)."""
 
     def __init__(self, cooldown_frames: int = 5):
         self.cooldown_frames = cooldown_frames
@@ -45,7 +47,8 @@ class AlertCooldownFilter:
         for det in detections:
             oid = _object_id(det)
             last = self._last_alert_frame.get(oid, -9999)
-            if fid - last >= self.cooldown_frames:
+            critical = int(det.get("urgency", 0)) >= CRITICAL_URGENCY_THRESHOLD
+            if critical or fid - last >= self.cooldown_frames:
                 result.append(det)
                 self._last_alert_frame[oid] = fid
         return result
