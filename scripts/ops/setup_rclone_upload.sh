@@ -3,7 +3,7 @@
 
 set -e
 
-PROJECT_DIR="/Users/nani/2026-Prototype"
+PROJECT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 DRIVE_FOLDER="MaxSight"
 
 echo "=========================================="

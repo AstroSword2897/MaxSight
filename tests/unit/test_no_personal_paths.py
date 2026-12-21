@@ -15,9 +15,6 @@ SHARED_ACCOUNTS = ("/home/runner/", "/home/ubuntu/", "/home/ec2-user/", "/home/s
 KNOWN_GAPS = {
     "backups/first3_epochs/epoch_losses.txt",
     "environment.yml",
-    "scripts/ops/patch_missing_images.py",
-    "scripts/ops/run_image_patcher.sh",
-    "scripts/ops/setup_rclone_upload.sh",
 }
 
 

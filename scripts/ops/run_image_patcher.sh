@@ -20,7 +20,6 @@ echo ""
 python3 scripts/ops/patch_missing_images.py \
     --split "${SPLIT}" \
     --workers 4 \
-    --root /Users/nani/2026-Prototype \
     2>&1 | tee "${LOG_FILE}"
 
 echo ""

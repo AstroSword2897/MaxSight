@@ -159,7 +159,7 @@ def main():
     parser.add_argument(
         "--root",
         type=Path,
-        default=Path("/Users/nani/2026-Prototype"),
+        default=Path(__file__).resolve().parents[2],
         help="Root directory of the project",
     )
 
