@@ -7,7 +7,7 @@ inputs:
     required: false
     default: "3.10"
   profile:
-    description: "Dependency profile: lint|contracts|drift|ops|torch-cpu|torch-cpu-full"
+    description: "Dependency profile: lint|security|contracts|drift|ops|torch-cpu|torch-cpu-full"
     required: true
 
 runs:
@@ -22,6 +22,7 @@ runs:
         cache-dependency-path: |
           requirements.txt
           requirements-ci/lint.txt
+          requirements-ci/security.txt
           requirements-ci/contracts.txt
           requirements-ci/drift.txt
           requirements-ci/ops.txt
@@ -30,10 +31,12 @@ runs:
 
     - name: Upgrade pip
       shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
       run: |
         set -euo pipefail
         python -m pip install --upgrade pip
-        echo "profile=${{ inputs.profile }}" >> "$GITHUB_STEP_SUMMARY"
+        echo "profile=$PROFILE" >> "$GITHUB_STEP_SUMMARY"
 
     - name: Install profile dependencies
       shell: bash
@@ -44,6 +47,9 @@ runs:
         case "$PROFILE" in
           lint)
             pip install -r requirements-ci/lint.txt
+            ;;
+          security)
+            pip install -r requirements-ci/security.txt
             ;;
           contracts)
             pip install -r requirements-ci/contracts.txt

@@ -4,6 +4,7 @@ name: model-evaluation
 # (see docs/architecture/v1/08-safety-validation.md).
 on:
   workflow_dispatch:
+permissions: {}
 jobs:
   placeholder:
     runs-on: ubuntu-latest

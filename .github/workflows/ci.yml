@@ -3,7 +3,8 @@
 # Required merge gates (when path filter matches, or forced on main/develop/dispatch):
 #   lint, regression-guards, stage-a-contracts, safety-gates (+ cert-matrix-contract), phone-app-layer,
 #   infra-iam, rag-reliability, drift-checks, torch-model-smoke / torch-condition-tensor /
-#   torch-timing (when torch_model), unit-tests-cpu (when ml_heavy/forced), sagemaker-ops (when ops).
+#   torch-timing (when torch_model), unit-tests-cpu + unit-tests-py312 (when ml_heavy/forced),
+#   sagemaker-ops (when ops).
 # Quality baseline drift lives in quality.yml (quality-drift).
 #
 # Path-filter owners (update globs when packages move):
@@ -18,6 +19,9 @@
 #   ml_heavy    -> ml/**, tests/test_*.py, requirements.txt, pyproject.toml
 #   ops         -> scripts/ops/**, sagemaker/infra stub tests
 #   any_code    -> ml/**, app/**, scripts/**, infra/**, tests/**, requirements*.txt, pyproject.toml
+#   ci          -> .github/**, requirements-ci/** (runs every job: these affect all of them)
+#
+# Workflow lint, secret scan, dependency audit and CodeQL live in security.yml.
 #
 # TODO(P0): cert-matrix-post-export for litert+coreml × 13 clinical modes (fail-closed before sign).
 
@@ -67,14 +71,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Decide force-all
         id: force
         run: |
           set -euo pipefail
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]] || \
-             { [[ "${{ github.event_name }}" == "push" ]] && \
-               { [[ "${{ github.ref }}" == "refs/heads/main" ]] || [[ "${{ github.ref }}" == "refs/heads/develop" ]]; }; }; then
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]] || \
+             { [[ "$GITHUB_EVENT_NAME" == "push" ]] && \
+               { [[ "$GITHUB_REF" == "refs/heads/main" ]] || [[ "$GITHUB_REF" == "refs/heads/develop" ]]; }; }; then
             echo "force=true" >> "$GITHUB_OUTPUT"
           else
             echo "force=false" >> "$GITHUB_OUTPUT"
@@ -86,6 +91,9 @@ jobs:
         id: filter
         with:
           filters: |
+            ci:
+              - '.github/**'
+              - 'requirements-ci/**'
             stage_a:
               - 'ml/runtime/stage_a/**'
               - 'ml/infra/artifact_signing.py'
@@ -192,6 +200,10 @@ jobs:
         run: |
           set -euo pipefail
           force="${{ steps.force.outputs.force }}"
+          # A changed action pin, workflow or CI requirement can break any job, so run them all.
+          if [[ "${{ steps.filter.outputs.ci }}" == "true" ]]; then
+            force=true
+          fi
           merge() {
             local name="$1"
             local filtered="$2"
@@ -232,7 +244,10 @@ jobs:
         set -euo pipefail
         flake8 ml/ app/ scripts/ --count --select=E9,F63,F7,F82 --show-source --statistics \
           --extend-exclude scripts/research_archive
+        # Syntax errors and undefined names, everywhere (flake8 above skips tests/ and tools/).
+        ruff check --select E9,F63,F7,F82 .
         ruff check ml/therapy ml/runtime app/personal_mode.py scripts/infra/pre_sagemaker_gate.py
+        git ls-files -z '*.sh' | xargs -0 shellcheck --severity=warning
         flake8 ml/ scripts/ --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics \
           --extend-exclude scripts/research_archive
         black --check ml/ scripts/ || true
@@ -536,6 +551,29 @@ jobs:
         pytest tests/ -q --tb=short --maxfail=10 -m "not benchmark" --junitxml=artifacts/unit-junit.xml
         python scripts/infra/validate_train_loop_contracts.py
 
+  unit-tests-py312:
+    # The README and environment.yml install Python 3.12, and 3.10 stopped getting security fixes in
+    # October 2026. Coverage runs here because sys.monitoring (3.12+) makes it cheap.
+    name: Unit tests Python 3.12
+    needs: detect-changes
+    if: needs.detect-changes.outputs.ml_heavy == 'true'
+    uses: ./.github/workflows/reusable-python.yml
+    with:
+      name: unit-tests-py312
+      python-version: "3.12"
+      profile: torch-cpu-full
+      timeout-minutes: 45
+      free-disk: true
+      artifact-name: unit-py312-artifacts
+      artifact-path: artifacts/
+      junit-path: artifacts/unit-py312-junit.xml
+      commands: |
+        set -euo pipefail
+        export COVERAGE_CORE=sysmon
+        pytest tests/ -q --tb=short --maxfail=10 -m "not benchmark" \
+          --cov --cov-report=term --cov-report=xml:artifacts/coverage.xml \
+          --junitxml=artifacts/unit-py312-junit.xml
+
   sagemaker-ops:
     name: SageMaker ops
     needs: detect-changes
@@ -593,6 +631,7 @@ jobs:
       - torch-condition-tensor
       - torch-timing
       - unit-tests-cpu
+      - unit-tests-py312
       - sagemaker-ops
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -600,6 +639,7 @@ jobs:
       - name: Aggregate results
         env:
           RESULTS: |
+            detect-changes=${{ needs.detect-changes.result }}
             lint=${{ needs.lint.result }}
             regression-guards=${{ needs.regression-guards.result }}
             stage-a-contracts=${{ needs.stage-a-contracts.result }}
@@ -612,6 +652,7 @@ jobs:
             torch-condition-tensor=${{ needs.torch-condition-tensor.result }}
             torch-timing=${{ needs.torch-timing.result }}
             unit-tests-cpu=${{ needs.unit-tests-cpu.result }}
+            unit-tests-py312=${{ needs.unit-tests-py312.result }}
             sagemaker-ops=${{ needs.sagemaker-ops.result }}
         run: |
           set -euo pipefail
@@ -629,6 +670,10 @@ jobs:
             result="${line#*=}"
             echo "$name -> $result"
             if [[ "$result" == "failure" || "$result" == "cancelled" ]]; then
+              failed=1
+            fi
+            # Every other job is skipped when this one does not succeed, so nothing was checked.
+            if [[ "$name" == "detect-changes" && "$result" != "success" ]]; then
               failed=1
             fi
           done <<< "$RESULTS"

@@ -78,6 +78,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Validate profile input
         env:
@@ -109,6 +110,8 @@ jobs:
         env:
           GATE_COMMANDS: ${{ inputs.commands }}
           GATE_NAME: ${{ inputs.name }}
+          GATE_PROFILE: ${{ inputs.profile }}
+          GATE_JUNIT: ${{ inputs.junit-path }}
         run: |
           set -euo pipefail
           printf '%s\n' "$GATE_COMMANDS" > /tmp/gate-commands.sh
@@ -124,8 +127,8 @@ jobs:
           {
             echo "## ${GATE_NAME}"
             echo ""
-            echo "- profile: \`${{ inputs.profile }}\`"
-            echo "- junit: \`${{ inputs.junit-path }}\`"
+            echo "- profile: \`${GATE_PROFILE}\`"
+            echo "- junit: \`${GATE_JUNIT}\`"
             echo ""
             echo '```bash'
             cat /tmp/gate-commands.sh
