@@ -49,6 +49,7 @@ except ImportError:
 
 from ml.training.observability import DEFAULT_MAX_SKIPPED_BATCH_RATIO
 from ml.training.assistive_metrics import AssistiveEvalAccumulator
+from ml.training.losses import LossContractError
 from ml.training.metrics import DetectionMetrics
 
 # GradNorm integration (optional)
@@ -68,6 +69,25 @@ VALIDATION_CONFIDENCE_THRESHOLD = 0.3
 DETECTION_SUMMARY_KEYS = (
     "map", "map_50", "map_75", "precision", "recall", "f1", "num_classes_evaluated",
 )
+
+
+def _split_loss_result(result: Any) -> Tuple[Any, Dict[str, Any]]:
+    """Total and per-head losses from a loss module: a dict, a tensor, or a (total, dict) pair.
+
+    The total of a pair is its first item. GradNorm's dict holds only a float copy of the total for
+    logging, and training on that copy gave every GradNorm tier no gradient.
+    """
+    if torch.is_tensor(result):
+        return result, {'total_loss': result}
+    if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], dict):
+        return result[0], {'total_loss': result[0], **result[1]}
+    if not isinstance(result, dict):
+        raise LossContractError(
+            f"The loss returned {type(result).__name__}; expected a dict, a tensor or (tensor, dict)."
+        )
+    if 'total_loss' not in result:
+        raise LossContractError(f"The loss result has no 'total_loss'; keys: {sorted(result)}")
+    return result['total_loss'], result
 
 
 def set_seed(seed: int = 42) -> None:
@@ -580,9 +600,9 @@ class ProductionTrainLoop:
             return
         if isinstance(self.loss_fn, nn.Module) and hasattr(self.loss_fn, "loss_functions"):
             head_losses = getattr(self.loss_fn, "loss_functions", {})
-            if isinstance(head_losses, dict) and head_losses:
+            if isinstance(head_losses, (dict, nn.ModuleDict)) and len(head_losses) > 0:
                 self.gradnorm_loss = GradNormMultiHeadLoss(
-                    head_losses=head_losses,
+                    head_losses=dict(head_losses.items()),
                     shared_params=list(self.backbone_params) if self.backbone_params else None,
                     alpha=self._gradnorm_alpha,
                     update_interval=self._gradnorm_update_interval,
@@ -662,56 +682,31 @@ class ProductionTrainLoop:
         outputs: Dict[str, torch.Tensor],
         targets: Dict[str, torch.Tensor],
         is_training: bool = True,
-    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-        """Compute multi-head loss with safe .get() defaults."""
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
+        """Return the total loss tensor and the per-head losses.
+
+        Raises LossContractError when there is no usable loss or, in training, when the total has no
+        gradient. Substituting a zero or a tiny stand-in term here reports a loss and learns nothing.
+        """
         if self.use_gradnorm and self.gradnorm_loss is not None and is_training:
-            total_loss, loss_dict = self.gradnorm_loss(outputs, targets, model=self.model)
-            if 'total_loss' not in loss_dict:
-                loss_dict['total_loss'] = total_loss.item() if torch.is_tensor(total_loss) else total_loss
+            result = self.gradnorm_loss(outputs, targets, model=self.model)
             if self.global_step % 100 == 0:
                 task_weights = getattr(self.gradnorm_loss, 'task_weights', None)
                 if task_weights is not None:
                     self.logger.debug(f"GradNorm task weights: {task_weights}")
         elif self.loss_fn is not None:
-            # Standard loss computation.
-            loss_result = self.loss_fn(outputs, targets)
-            
-            # Handle both dict and tensor returns.
-            if isinstance(loss_result, dict):
-                loss_dict = loss_result
-            elif torch.is_tensor(loss_result):
-                loss_dict = {'total_loss': loss_result}
-            else:
-                # Try tuple (loss, dict) format.
-                if isinstance(loss_result, tuple) and len(loss_result) == 2:
-                    total_loss_val, loss_dict = loss_result
-                    if 'total_loss' not in loss_dict:
-                        loss_dict['total_loss'] = total_loss_val
-                else:
-                    loss_dict = {'total_loss': torch.tensor(0.0, device=self.device)}
+            result = self.loss_fn(outputs, targets)
         else:
-            if is_training and self.loss_fn is None:
-                self.logger.warning(
-                    "No loss function provided! Training with zero loss. "
-                    "For T5's 15-head architecture, provide MultiHeadLoss or GradNormMultiHeadLoss."
-                )
-            loss_dict = {
-                'total_loss': torch.tensor(0.0, device=self.device),
-                'classification_loss': torch.tensor(0.0, device=self.device),
-                'localization_loss': torch.tensor(0.0, device=self.device),
-                'objectness_loss': torch.tensor(0.0, device=self.device)
-            }
-        
-        # Safe access with defaults.
-        total_loss = loss_dict.get('total_loss', torch.tensor(0.0, device=self.device))
+            raise LossContractError(
+                "No loss function configured. Provide MultiHeadLoss or GradNormMultiHeadLoss."
+            )
+        total_loss, loss_dict = _split_loss_result(result)
         if not torch.is_tensor(total_loss):
-            total_loss = torch.tensor(total_loss, device=self.device)
-        if not total_loss.requires_grad and outputs:
-            for v in outputs.values():
-                if torch.is_tensor(v) and v.requires_grad and v.numel() > 0:
-                    total_loss = total_loss + 1e-8 * v.pow(2).mean()
-                    break
-        
+            total_loss = torch.tensor(float(total_loss), device=self.device)
+        if is_training and torch.is_grad_enabled() and not total_loss.requires_grad:
+            raise LossContractError(
+                "The training loss has no gradient: it does not depend on any trainable model output."
+            )
         return total_loss, loss_dict
     
     def _step_optimizer(self) -> None:
@@ -873,8 +868,15 @@ class ProductionTrainLoop:
                     outputs = self.model(images)
                     loss, loss_dict = self.compute_multihead_loss(outputs, targets, is_training=True)
                     loss = loss / self.gradient_accumulation_steps
+            except LossContractError:
+                raise  # Every batch would fail the same way.
             except Exception as e:
                 self.logger.error(f"Forward pass failed at batch {batch_idx}: {e}")
+                skipped_batches += 1
+                continue
+            
+            if not torch.isfinite(loss):
+                self.logger.error(f"Loss is {loss.item()} at batch {batch_idx}; skipping the update")
                 skipped_batches += 1
                 continue
             
@@ -1035,6 +1037,8 @@ class ProductionTrainLoop:
                                 batch_idx,
                                 e,
                             )
+                except LossContractError:
+                    raise  # Every batch would fail the same way.
                 except Exception as e:
                     self.logger.error(f"Validation failed at batch {batch_idx}: {e}")
                     continue

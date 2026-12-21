@@ -42,7 +42,7 @@ def test_scalar_mse_batched_mean_over_last_dim() -> None:
     assert L.item() == pytest.approx(0.25)
 
 
-def test_multihead_temporal_skips_missing_pair() -> None:
+def test_multihead_temporal_rejects_missing_pair() -> None:
     m = MultiHeadLoss(
         {
             "temporal_consistency": ScalarMSELoss(),
@@ -52,9 +52,8 @@ def test_multihead_temporal_skips_missing_pair() -> None:
     )
     preds = {"temporal_consistency": torch.tensor([[0.5]], dtype=torch.float32)}
     targs = {"temporal_consistency": torch.tensor([0.5])}
-    out = m(preds, targs)
-    assert out["total_loss"].item() == pytest.approx(0.0, abs=1e-6)
-    assert "flicker" not in out or out.get("flicker") is None
+    with pytest.raises(ValueError, match="flicker"):
+        m(preds, targs)
 
 
 def test_multihead_temporal_numeric_total() -> None:

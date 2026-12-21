@@ -311,7 +311,7 @@ class GradNormMultiHeadLoss(nn.Module):
             try:
                 pred, targ = None, None
                 if head_name == "objectness" and aligned_pred is not None and aligned_target is not None:
-                    pred = aligned_pred.get("objectness")
+                    pred = outputs.get("objectness_logits", aligned_pred.get("objectness"))
                     targ = aligned_target.get("objectness")
                 elif head_name == "classification" and aligned_pred is not None and aligned_target is not None:
                     pred = aligned_pred.get("classification")
@@ -363,9 +363,11 @@ class GradNormMultiHeadLoss(nn.Module):
                     zero_loss = torch.tensor(0.0, device=device, requires_grad=True)
                     head_loss_dicts[head_name] = {"loss": zero_loss}
                     continue
-                # ObjectnessLoss expects logits; model may return sigmoid scores.
+                # ObjectnessLoss expects logits. Without them, recover them from the sigmoid scores,
+                # which loses the gradient wherever the score has saturated.
                 if (
                     head_name == "objectness"
+                    and "objectness_logits" not in outputs
                     and pred.dtype == torch.float32
                     and pred.min() >= 0
                     and pred.max() <= 1

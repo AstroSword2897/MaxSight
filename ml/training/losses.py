@@ -1,8 +1,14 @@
 """Per-head loss definitions for MaxSight. Each head supports assistive outputs: what is in the scene, where it is, how urgent, and at what distance—so the system can guide users with low vision or blindness safely."""
 
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Any
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from ml.training.matching import build_matched_pred_targets, valid_gt_mask
 
 
 class ObjectnessLoss(nn.Module):
@@ -233,38 +239,107 @@ class FatigueLoss(nn.Module):
         return self.bce(predictions, targets)
 
 
+# The model output each supported head reads, under MaxSightCNN's name for it.
+HEAD_OUTPUT_KEYS: Mapping[str, str] = MappingProxyType(
+    {
+        "objectness": "objectness_logits",
+        "classification": "classifications",
+        "box": "boxes",
+        "distance": "distance_zones",
+        "urgency": "urgency_scores",
+        "temporal_consistency": "temporal_consistency",
+        "flicker": "flicker",
+    }
+)
+# The batch target each supported head reads, under the dataset's name for it. Matching builds the
+# objectness target from the boxes: 1 where an object is assigned, 0 elsewhere.
+HEAD_TARGET_KEYS: Mapping[str, str] = MappingProxyType(
+    {
+        "objectness": "boxes",
+        "classification": "labels",
+        "box": "boxes",
+        "distance": "distance",
+        "urgency": "urgency",
+        "temporal_consistency": "temporal_consistency",
+        "flicker": "flicker",
+    }
+)
+# Outputs are per grid location and targets are per object, so these heads first need each object
+# assigned to one location (Hungarian matching).
+MATCHED_HEADS = frozenset({"objectness", "classification", "box", "distance"})
+# Everything build_matched_pred_targets reads, whichever matched heads are active.
+MATCHING_OUTPUT_KEYS = ("boxes", "classifications")
+MATCHING_TARGET_KEYS = ("boxes", "labels", "distance")
+# Keys of each object-level head in the matched predictions and matched targets.
+_MATCHED_PAIR_KEYS: Mapping[str, tuple[str, str]] = MappingProxyType(
+    {
+        "classification": ("classification", "labels"),
+        "box": ("box", "boxes"),
+        "distance": ("distance", "distance"),
+    }
+)
+DEFAULT_LOSS_WEIGHTS: Mapping[str, float] = MappingProxyType(
+    {
+        "objectness": 1.0,
+        "classification": 1.0,
+        "box": 1.0,
+        "distance": 0.5,
+        "urgency": 2.0,  # Higher weight for safety.
+        "temporal_consistency": 0.2,
+        "flicker": 0.15,
+    }
+)
+
+
+class LossContractError(ValueError):
+    """A loss head, model output, target or loss result that training cannot use.
+
+    Raised rather than skipped: a skipped head trains nothing while the run still reports a loss.
+    """
+
+
+def _check_heads(
+    loss_functions: Mapping[str, nn.Module], loss_weights: Mapping[str, float] | None
+) -> None:
+    """Reject heads the loss cannot compute, and weights that do not match the heads."""
+    if not loss_functions:
+        raise LossContractError("MultiHeadLoss needs at least one loss head")
+    unsupported = sorted(set(loss_functions) - set(HEAD_OUTPUT_KEYS))
+    if unsupported:
+        raise LossContractError(
+            f"unsupported loss heads {unsupported}; supported heads: {sorted(HEAD_OUTPUT_KEYS)}"
+        )
+    if loss_weights is not None and set(loss_weights) != set(loss_functions):
+        raise LossContractError(
+            f"loss weights {sorted(loss_weights)} must name exactly the loss heads "
+            f"{sorted(loss_functions)}"
+        )
+
+
 class MultiHeadLoss(nn.Module):
-    """Combined multi-head loss with optional per-head weights. Balances detection, safety (urgency/distance), and accessibility (description/OCR) so the assistive system performs well end-to-end."""
+    """Weighted sum of per-head losses for MaxSightCNN outputs and dataset targets.
+
+    Each head reads the output and target named in HEAD_OUTPUT_KEYS and HEAD_TARGET_KEYS. An
+    unsupported head, a weight without a head, or a missing output or target raises
+    LossContractError.
+    """
 
     def __init__(
         self,
-        loss_functions: dict[str, nn.Module],
-        loss_weights: dict[str, float] | None = None,
+        loss_functions: Mapping[str, nn.Module],
+        loss_weights: Mapping[str, float] | None = None,
         use_gradnorm: bool = False,
     ):
         super().__init__()
-        self.loss_functions = loss_functions
+        _check_heads(loss_functions, loss_weights)
+        # A ModuleDict, so .to(device) also moves the heads' class-weight buffers.
+        self.loss_functions = nn.ModuleDict(loss_functions)
         self.use_gradnorm = use_gradnorm
-        if loss_weights is None:
-            loss_weights = {
-                "objectness": 1.0,
-                "classification": 1.0,
-                "box": 1.0,
-                "distance": 0.5,
-                "urgency": 2.0,  # Higher weight for safety.
-                "uncertainty": 0.5,
-                "depth": 1.0,
-                "motion": 0.3,
-                "scene_description": 0.2,
-                "ocr": 0.2,
-                "fatigue": 0.1,
-                "temporal_consistency": 0.2,
-                "flicker": 0.15,
-            }
+        self._head_names = list(self.loss_functions.keys())
+        weights = DEFAULT_LOSS_WEIGHTS if loss_weights is None else loss_weights
         self.register_buffer(
-            "loss_weights", torch.tensor([loss_weights.get(name, 1.0) for name in loss_functions])
+            "loss_weights", torch.tensor([float(weights[name]) for name in self._head_names])
         )
-        self._head_names = list(loss_functions.keys())
 
     def get_loss_weights(self) -> dict[str, float]:
         """Return the current per-head weights for logging/experiments."""
@@ -289,23 +364,68 @@ class MultiHeadLoss(nn.Module):
                     weights[i] = v
 
     def forward(
-        self, predictions: dict[str, torch.Tensor], targets: dict[str, torch.Tensor]
+        self, predictions: Mapping[str, torch.Tensor], targets: Mapping[str, torch.Tensor]
     ) -> dict[str, torch.Tensor]:
-        """Compute losses for all heads."""
-        losses = {}
-        total_loss = 0.0
+        """Return each head's unweighted loss, and ``total_loss``, their weighted sum."""
+        self._check_inputs(predictions, targets)
+        matched = self._match(predictions, targets)
+        losses = {
+            head: self._head_loss(head, predictions, targets, matched) for head in self._head_names
+        }
+        weighted = [self.loss_weights[i] * losses[head] for i, head in enumerate(self._head_names)]
+        return {**losses, "total_loss": torch.stack(weighted).sum()}
 
-        for i, (head_name, loss_fn) in enumerate(self.loss_functions.items()):
-            if head_name in predictions and head_name in targets:
-                loss = loss_fn(predictions[head_name], targets[head_name])
-                weights = self.loss_weights
-                w = weights[i] if isinstance(weights, torch.Tensor) else 1.0
-                weighted_loss = w * loss
-                losses[head_name] = loss
-                total_loss += weighted_loss
+    def _check_inputs(self, predictions: Mapping[str, Any], targets: Mapping[str, Any]) -> None:
+        """Raise when any configured head lacks its model output or its target."""
+        outputs_needed = {HEAD_OUTPUT_KEYS[head] for head in self._head_names}
+        targets_needed = {HEAD_TARGET_KEYS[head] for head in self._head_names}
+        if MATCHED_HEADS.intersection(self._head_names):
+            outputs_needed.update(MATCHING_OUTPUT_KEYS)
+            targets_needed.update(MATCHING_TARGET_KEYS)
+        missing = [
+            *(f"model output '{k}'" for k in sorted(outputs_needed) if predictions.get(k) is None),
+            *(f"target '{k}'" for k in sorted(targets_needed) if targets.get(k) is None),
+        ]
+        if missing:
+            raise LossContractError(
+                f"loss heads {self._head_names} cannot be computed; missing {', '.join(missing)}"
+            )
 
-        losses["total_loss"] = total_loss
-        return losses
+    def _match(
+        self, predictions: Mapping[str, Any], targets: Mapping[str, Any]
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+        """Assign each object to one grid location. Empty when no active head needs it."""
+        if not MATCHED_HEADS.intersection(self._head_names):
+            return {}, {}
+        pairs = build_matched_pred_targets(dict(predictions), dict(targets))
+        objects = int(valid_gt_mask(targets["boxes"]).sum())
+        assigned = int(pairs[1]["labels"].numel())
+        if assigned != objects:
+            raise RuntimeError(f"matching assigned {assigned} of {objects} objects to locations")
+        return pairs
+
+    def _head_loss(
+        self,
+        head: str,
+        predictions: Mapping[str, torch.Tensor],
+        targets: Mapping[str, torch.Tensor],
+        matched: tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]],
+    ) -> torch.Tensor:
+        """One head's unweighted loss."""
+        loss_fn = self.loss_functions[head]
+        matched_predictions, matched_targets = matched
+        if head == "objectness":
+            logits = predictions[HEAD_OUTPUT_KEYS[head]]
+            return loss_fn(logits, matched_targets["objectness"].to(logits.dtype))
+        if head not in _MATCHED_PAIR_KEYS:
+            return loss_fn(predictions[HEAD_OUTPUT_KEYS[head]], targets[HEAD_TARGET_KEYS[head]])
+        prediction_key, target_key = _MATCHED_PAIR_KEYS[head]
+        prediction, target = matched_predictions[prediction_key], matched_targets[target_key]
+        if target.shape[0] == 0:
+            return prediction.new_zeros(())  # No objects in the batch: only objectness can learn.
+        if head == "classification":  # ClassificationLoss takes [B, N, C] and [B, N].
+            return loss_fn(prediction.unsqueeze(0), target.unsqueeze(0))
+        return loss_fn(prediction, target)
 
 
 GROUND_TRUTH_SOURCES = {

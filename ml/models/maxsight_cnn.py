@@ -1906,6 +1906,7 @@ class MaxSightCNN(nn.Module):
             "classifications": cls_logits,
             "boxes": box_preds,
             "objectness": obj_scores,
+            "objectness_logits": obj_logits,  # For the loss: the sigmoid above saturates.
             "text_regions": text_scores,
             "scene_embedding": scene_emb,
             "urgency_scores": urgency,

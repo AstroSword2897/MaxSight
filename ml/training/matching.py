@@ -56,6 +56,15 @@ def compute_giou_cost(pred_boxes: torch.Tensor, gt_boxes: torch.Tensor) -> torch
     return 1.0 - giou
 
 
+def valid_gt_mask(gt_boxes: torch.Tensor) -> torch.Tensor:
+    """True for real objects in zero-padded ``[..., 4]`` cxcywh targets: width and height above 0.
+
+    The dataset clamps real boxes to at least 1e-4 and pads with all-zero rows, so labels (class 0
+    is a real class) cannot mark padding. Matching and target building must use this same rule.
+    """
+    return (gt_boxes[..., 2] > 0) & (gt_boxes[..., 3] > 0)
+
+
 def _assert_finite(name: str, t: torch.Tensor) -> None:
     if torch.isnan(t).any() or torch.isinf(t).any():
         n_nan = torch.isnan(t).sum().item()
@@ -101,7 +110,7 @@ def compute_matching_cost(
         pred_boxes.unsqueeze(1),
         gt_boxes.unsqueeze(0),
         p=1,
-    ).squeeze()
+    ).squeeze(1)  # [P, 1, G] -> [P, G]. A bare squeeze() also dropped G for one-object images.
 
     giou_cost = compute_giou_cost(pred_boxes, gt_boxes)
     total_cost = lambda_class * class_cost + lambda_bbox * bbox_cost + lambda_giou * giou_cost
@@ -264,7 +273,7 @@ def match_batch(
     costs_list: list[torch.Tensor] = []
 
     for i in range(batch_size):
-        valid_gt = (gt_boxes[i, :, 2] > 0) & (gt_boxes[i, :, 3] > 0)
+        valid_gt = valid_gt_mask(gt_boxes[i])
 
         if torch.isnan(gt_boxes[i]).any() or torch.isinf(gt_boxes[i]).any():
             logger.warning("Sample %d has NaN/Inf in gt_boxes, skipping", i)
@@ -346,7 +355,7 @@ def build_matched_pred_targets(
         if idx.size(1) == 0:
             continue
 
-        valid_gt = gt_boxes[i, :, 2] > 0
+        valid_gt = valid_gt_mask(gt_boxes[i])
         gt_boxes_valid = gt_boxes[i][valid_gt]
         gt_labels_valid = gt_labels[i][valid_gt]
         num_gt_valid = gt_labels_valid.size(0)
@@ -368,7 +377,7 @@ def build_matched_pred_targets(
 
     num_classes = pred_logits.size(-1)
     aligned_pred = {
-        "objectness": outputs["objectness"],
+        "objectness": outputs.get("objectness"),
         "classification": torch.cat(matched_pred_cls, dim=0)
         if matched_pred_cls
         else torch.empty(0, num_classes, device=device),
