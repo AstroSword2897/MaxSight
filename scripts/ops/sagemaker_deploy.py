@@ -48,10 +48,9 @@ if str(REPO) not in sys.path:
 from ml.infra.model_registry import ModelEntry, ModelRegistry  # noqa: E402
 from ml.infra.sagemaker_utils import (  # noqa: E402
     SMConfig,
+    build_model,
     deploy_model,
-    get_execution_role,
     get_latest_training_job_output,
-    get_session,
 )
 
 
@@ -86,7 +85,7 @@ def parse_args() -> argparse.Namespace:
     p_dep.add_argument("--model-data", default="", help="S3 URI to model.tar.gz")
     p_dep.add_argument("--job-name", default="", help="SageMaker training job to pull model from")
     p_dep.add_argument("--instance", default="ml.g5.xlarge")
-    p_dep.add_argument("--workers", type=int, default=2)
+    p_dep.add_argument("--workers", type=int, default=1, help="Each worker loads its own model")
     p_dep.add_argument(
         "--register", action="store_true", help="Register deployed model in local registry"
     )
@@ -196,16 +195,13 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             "instance": args.instance,
             "workers": args.workers,
         }
-        if cfg.subnets and cfg.security_group_ids:
-            out["vpc"] = {
-                "subnets": list(cfg.subnets),
-                "security_group_ids": list(cfg.security_group_ids),
-            }
+        if cfg.network:
+            out["vpc"] = cfg.network
         print(json.dumps(out, indent=2))
         return 0
 
     cfg.instance_type_infer = args.instance
-    predictor = deploy_model(cfg, model_data, args.endpoint, model_server_workers=args.workers)
+    deploy_model(cfg, model_data, args.endpoint, model_server_workers=args.workers)
     print(f"Endpoint deployed: {args.endpoint}")
     print(
         f"Invoke URL: https://runtime.sagemaker.{cfg.region}.amazonaws.com/endpoints/{args.endpoint}/invocations"
@@ -261,20 +257,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
 def cmd_batch(args: argparse.Namespace) -> int:
     import time
 
-    cfg = _cfg(args)
-    session = get_session(cfg.region)
-    role = get_execution_role(cfg.role_arn)
-
-    from sagemaker.pytorch import PyTorchModel  # type: ignore
-
-    model = PyTorchModel(
-        model_data=args.model_data,
-        role=role,
-        framework_version="2.1",
-        py_version="py310",
-        entry_point="ml/infra/inference_handler.py",
-        sagemaker_session=session,
-    )
+    model = build_model(_cfg(args), args.model_data)
     job_name = args.job_name or f"maxsight-batch-{time.strftime('%Y%m%d-%H%M%S')}"
     transformer = model.transformer(
         instance_count=1,

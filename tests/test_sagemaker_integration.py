@@ -41,13 +41,6 @@ def test_pipeline_config_prefers_env_over_processing_paths(
     assert cfg.input_dir == d.resolve()
 
 
-def test_default_source_dir_points_at_repo() -> None:
-    from ml.infra.sagemaker_utils import _default_source_dir
-
-    root = Path(_default_source_dir())
-    assert (root / "ml" / "training" / "sagemaker_entry.py").is_file()
-
-
 def test_metric_definition_names_are_unique() -> None:
     names = [m["Name"] for m in TRAINING_METRIC_DEFINITIONS]
     assert len(names) == len(set(names))

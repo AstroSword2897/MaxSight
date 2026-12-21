@@ -23,7 +23,6 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
-import logging
 import sys
 from pathlib import Path
 
@@ -32,8 +31,6 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from ml.infra.sagemaker_utils import SMConfig, get_execution_role, get_session  # noqa: E402
-
-logger = logging.getLogger(__name__)
 
 
 def parse_args() -> argparse.Namespace:
@@ -86,22 +83,14 @@ def main() -> int:
 
     payload = {
         "job_name": job_name,
-        "framework": "PyTorchProcessor",
+        "framework": "ScriptProcessor",
         "entry": "ml/pipeline/sagemaker_entrypoint.py",
-        "source_dir": str(REPO),
         "input_s3": args.input_s3,
         "output_s3": args.output_s3,
         "instance": args.instance,
     }
-    if cfg.subnets and cfg.security_group_ids:
-        payload["vpc"] = {
-            "subnets": list(cfg.subnets),
-            "security_group_ids": list(cfg.security_group_ids),
-        }
-    elif cfg.subnets or cfg.security_group_ids:
-        logger.warning(
-            "SM_SUBNET_IDS and SM_SECURITY_GROUP_IDS must both be set for VPC processing; ignoring partial VPC config."
-        )
+    if cfg.network:
+        payload["vpc"] = cfg.network
     if cfg.volume_kms_key_id:
         payload["volume_kms_key"] = cfg.volume_kms_key_id
 
@@ -110,33 +99,36 @@ def main() -> int:
         return 0
 
     try:
-        from sagemaker.processing import ProcessingInput, ProcessingOutput  # type: ignore
-        from sagemaker.pytorch.processing import PyTorchProcessor  # type: ignore
+        from sagemaker.network import NetworkConfig  # type: ignore
+        from sagemaker.processing import (  # type: ignore
+            ProcessingInput,
+            ProcessingOutput,
+            ScriptProcessor,
+        )
     except ImportError as e:
         print("Error: install sagemaker SDK: pip install sagemaker", file=sys.stderr)
         print(e, file=sys.stderr)
         return 1
 
-    session = get_session(cfg.region)
-    proc_kw: dict = dict(
-        framework_version="2.1.0",
-        py_version="py310",
+    optional: dict = {}
+    if cfg.network:
+        optional["network_config"] = NetworkConfig(**cfg.network)
+    if cfg.volume_kms_key_id:
+        optional["volume_kms_key"] = cfg.volume_kms_key_id
+    processor = ScriptProcessor(
+        image_uri=cfg.container_image,
+        command=["python"],
         role=get_execution_role(cfg.role_arn),
         instance_type=args.instance,
         instance_count=1,
         base_job_name="maxsight-pipeline",
-        sagemaker_session=session,
+        sagemaker_session=get_session(cfg.region),
+        **optional,
     )
-    if cfg.subnets and cfg.security_group_ids:
-        proc_kw["subnets"] = list(cfg.subnets)
-        proc_kw["security_group_ids"] = list(cfg.security_group_ids)
-    if cfg.volume_kms_key_id:
-        proc_kw["volume_kms_key"] = cfg.volume_kms_key_id
-    pytorch_processor = PyTorchProcessor(**proc_kw)
 
-    pytorch_processor.run(
-        code="ml/pipeline/sagemaker_entrypoint.py",
-        source_dir=str(REPO),
+    # Only this file is uploaded; the ml package it imports is already in the image.
+    processor.run(
+        code=str(REPO / "ml/pipeline/sagemaker_entrypoint.py"),
         inputs=[
             ProcessingInput(
                 input_name="train",
