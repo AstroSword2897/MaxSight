@@ -294,7 +294,7 @@ Secrets are marked **secret**. Never commit them, and in AWS use Secrets Manager
 | `DEBUG`, `DEBUG_LEVEL` | `0`, `off` | `ml/middleware/error_sanitizer.py` | error detail in responses (keep off in prod) |
 | `HTTPS` | – | `ml/middleware/security_headers.py` | HSTS headers |
 | `IMAGE_DIR` | required | `scripts/ops/find_annotation_images.py` | image root |
-| Simulator: `FLASK_ENV`, `MAXSIGHT_PORT`, `MAXSIGHT_STRICT_PORT`, `MAXSIGHT_CHECKPOINT_PATH`, `MAXSIGHT_CORS_ORIGINS`, `MAXSIGHT_BEHIND_PROXY`, `MAXSIGHT_ENABLE_HAPTICS_STUB`, `MAXSIGHT_ALLOW_LEGACY_PICKLE` | various | `tools/simulation/*` | development harness only |
+| Simulator: `FLASK_ENV`, `MAXSIGHT_HOST` (default 127.0.0.1; any other address turns debug off), `MAXSIGHT_PORT`, `MAXSIGHT_STRICT_PORT`, `MAXSIGHT_CHECKPOINT_PATH`, `MAXSIGHT_CORS_ORIGINS`, `MAXSIGHT_BEHIND_PROXY`, `MAXSIGHT_ENABLE_HAPTICS_STUB`, `MAXSIGHT_ALLOW_LEGACY_PICKLE` | various | `tools/simulation/*` | development harness only |
 
 ## 8. Inputs: command-line entry points
 

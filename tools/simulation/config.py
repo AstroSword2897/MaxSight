@@ -25,11 +25,14 @@ def _default_demo_assumptions() -> dict[str, Any]:
     }
 
 
+LOOPBACK_HOST = "127.0.0.1"
+
+
 @dataclass
 class SimulatorConfig:
     """Centralized configuration for the simulator and local product demo server."""
 
-    host: str = "0.0.0.0"
+    host: str = LOOPBACK_HOST
     port: int = 8005
     debug: bool = True
 
@@ -120,6 +123,18 @@ def _apply_runtime_and_flask_env(cfg: SimulatorConfig) -> None:
         cfg.debug = False
 
 
+def _apply_host_env(cfg: SimulatorConfig) -> None:
+    """Listen on this machine only, unless MAXSIGHT_HOST names another address.
+
+    The Flask debugger must never be reachable from another machine, so any other host
+    turns debug off."""
+    host = os.getenv("MAXSIGHT_HOST", "").strip() or LOOPBACK_HOST
+    cfg.host = host
+    if host not in (LOOPBACK_HOST, "localhost", "::1") and cfg.debug:
+        warnings.warn(f"MAXSIGHT_HOST={host!r} is reachable from other machines; debug is off.")
+        cfg.debug = False
+
+
 def _apply_port_env(cfg: SimulatorConfig) -> None:
     raw = os.getenv("MAXSIGHT_PORT", "").strip()
     if not raw:
@@ -143,4 +158,5 @@ if os.getenv("MAXSIGHT_CHECKPOINT_PATH"):
         warnings.warn(f"Checkpoint path from environment does not exist: {checkpoint_path}")
 
 _apply_port_env(config)
+_apply_host_env(config)
 _apply_runtime_and_flask_env(config)

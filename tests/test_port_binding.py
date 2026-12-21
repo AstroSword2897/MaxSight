@@ -47,3 +47,24 @@ def test_strict_raises_when_busy() -> None:
             resolve_listen_port("127.0.0.1", held, strict=True)
     finally:
         s.close()
+
+
+def test_simulator_listens_only_on_this_machine_by_default(monkeypatch) -> None:
+    from tools.simulation import config as sim_config
+
+    monkeypatch.delenv("MAXSIGHT_HOST", raising=False)
+    cfg = sim_config.SimulatorConfig()
+    sim_config._apply_host_env(cfg)
+
+    assert cfg.host == "127.0.0.1"
+
+
+def test_other_hosts_are_opt_in_and_turn_debug_off(monkeypatch) -> None:
+    from tools.simulation import config as sim_config
+
+    monkeypatch.setenv("MAXSIGHT_HOST", "0.0.0.0")
+    cfg = sim_config.SimulatorConfig(debug=True)
+    with pytest.warns(UserWarning, match="debug"):
+        sim_config._apply_host_env(cfg)
+
+    assert (cfg.host, cfg.debug) == ("0.0.0.0", False)
