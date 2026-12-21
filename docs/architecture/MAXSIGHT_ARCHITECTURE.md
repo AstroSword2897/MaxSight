@@ -502,7 +502,7 @@ near-duplicate check.
 
 ## 15. AWS preparation checklist
 
-1. **Environment:** Python 3.11 with `requirements.txt`. It includes `faiss-cpu` and `cryptography`;
+1. **Environment:** Python 3.15 with `requirements-lock/cpu.txt`. It includes `faiss-cpu` and `cryptography`;
    on macOS hosts `tests/conftest.py` applies the OpenMP guard.
 2. **Run the full suite** on an instance with enough disk (≥ 10 GB free): `pytest -q`. The last clean
    local baseline before this revision was 1301 passed, 5 skipped, 12 xfailed, 0 failed.

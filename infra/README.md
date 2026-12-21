@@ -8,11 +8,12 @@ IAM policy stubs, S3 layout, encryption choices, and SageMaker environment refer
 |---|---|---|
 | `SAGEMAKER_ROLE_ARN` | All `scripts/ops/` launchers | Full ARN of the SageMaker execution role. See `iam/sagemaker_execution_role.json`. |
 | `MAXSIGHT_S3_BUCKET` | All `scripts/ops/` launchers | S3 bucket for training artefacts, checkpoints, medallion sync, and gold uploads. |
+| `MAXSIGHT_SM_IMAGE` | `SMConfig.container_image` | Address of our container image in ECR, preferably with its digest. Every job needs it; there is no default. Built from `sagemaker/Dockerfile`. |
 | `AWS_DEFAULT_REGION` | `ml/infra/sagemaker_utils.py` | AWS region. Defaults to `us-east-1`. |
 | `MAXSIGHT_SKIP_ROLE_ASSERT` | `ml/infra/sagemaker_utils.py` | Set to `1` to skip the account assertion in `get_execution_role`. Use only for intentional cross-account deploys. |
 | `MAXSIGHT_MODEL_PACKAGE_GROUP` | `ml/infra/model_registry.py` | SageMaker Model Package Group name. When set and `register_model(..., upload_to_s3=True)` runs, a package is created with `PendingManualApproval`. |
 | `MAXSIGHT_ENV` | `scripts/ops/sagemaker_deploy.py` | If `production` or `prod`, `--skip-registry-check` is **rejected** (deploy gate). |
-| `SM_SUBNET_IDS` | `SMConfig` / `build_estimator`, `deploy_model` | Comma-separated subnet IDs for VPC-only training and inference. Must be used with `SM_SECURITY_GROUP_IDS`. |
+| `SM_SUBNET_IDS` | `SMConfig.network` | Comma-separated subnet IDs for training, endpoints, batch and processing in a private network. Setting only one of this and `SM_SECURITY_GROUP_IDS` is an error. |
 | `SM_SECURITY_GROUP_IDS` | Same | Comma-separated security group IDs. |
 | `SM_VOLUME_KMS_KEY_ID` | `build_estimator` | Optional KMS key id or ARN for training volume encryption at rest. |
 | `MAXSIGHT_S3_PREFIX` | `SMConfig` | Key prefix inside the bucket (default `maxsight`). |

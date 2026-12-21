@@ -11,12 +11,6 @@ HOME_PATH = r"(/Users|/home)/[a-z][a-z0-9_.-]+/"
 # Accounts that exist on shared images, not people.
 SHARED_ACCOUNTS = ("/home/runner/", "/home/ubuntu/", "/home/ec2-user/", "/home/sagemaker-user/")
 
-# Files that already contain one. Remove the entry when a file is cleaned; never add one.
-KNOWN_GAPS = {
-    "backups/first3_epochs/epoch_losses.txt",
-    "environment.yml",
-}
-
 
 def _files_with_home_paths() -> set[str]:
     done = subprocess.run(
@@ -32,11 +26,6 @@ def test_pattern_recognises_home_directories():
     assert not re.search(HOME_PATH, "/opt/ml/input/data/")
 
 
-def test_no_new_file_contains_a_home_directory():
-    new = _files_with_home_paths() - KNOWN_GAPS
-    assert not new, f"use a relative path or an environment variable: {sorted(new)}"
-
-
-def test_known_gaps_are_still_gaps():
-    fixed = KNOWN_GAPS - _files_with_home_paths()
-    assert not fixed, f"cleaned; remove from KNOWN_GAPS: {sorted(fixed)}"
+def test_no_file_contains_a_home_directory():
+    found = _files_with_home_paths()
+    assert not found, f"use a relative path or an environment variable: {sorted(found)}"

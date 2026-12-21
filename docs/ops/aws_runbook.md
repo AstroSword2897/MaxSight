@@ -4,6 +4,9 @@ End-to-end steps to prove training, registry, deploy, invoke, and CloudWatch met
 
 ## 1. Preconditions
 
+- **No paid GPU job yet.** First finish the open checks in [python-3.15.md](python-3.15.md).
+- **Container image:** build `infra/sagemaker/Dockerfile`, push it to ECR and set `MAXSIGHT_SM_IMAGE` to its
+  address. The code runs from the image, so rebuild it after a code change.
 - Complete **[pre_integration_checklist.md](pre_integration_checklist.md)** (ordered IAM, S3, registry, optional VPC).
 - Apply IAM stubs under `infra/iam/` (placeholders replaced). See **[../../infra/README.md](../../infra/README.md)**.
 - Bucket: versioning on, lifecycle optional, encryption chosen (SSE-S3 or SSE-KMS).
@@ -45,6 +48,8 @@ python scripts/ops/sagemaker_train.py \
   --bucket "$MAXSIGHT_S3_BUCKET" \
   --role "$SAGEMAKER_ROLE_ARN" \
   --config ml/training/configs/t0_baseline.yaml \
+  --train-s3 "s3://$MAXSIGHT_S3_BUCKET/data/train/" \
+  --val-s3 "s3://$MAXSIGHT_S3_BUCKET/data/val/" \
   --epochs 1
 ```
 
