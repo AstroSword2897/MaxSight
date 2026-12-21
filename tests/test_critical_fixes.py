@@ -3,7 +3,6 @@
 import sys
 import threading
 import time
-import unittest.mock
 from pathlib import Path
 from queue import Queue
 
@@ -14,8 +13,6 @@ from PIL import Image
 # Add parent directory to path.
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-sys.modules["flask"] = unittest.mock.MagicMock()
-sys.modules["flask_cors"] = unittest.mock.MagicMock()
 
 # Import web simulator properly.
 from ml.utils.ocr_integration import OCRIntegration
