@@ -11,6 +11,7 @@ from ml.runtime_constants import (
     ALERTS_PER_MINUTE_CAP,
     CRITICAL_URGENCY_THRESHOLD,
     MIN_CHANNEL_INTERVAL_S,
+    NO_HAZARD_MESSAGE,
 )
 
 try:
@@ -445,7 +446,7 @@ class CrossModalScheduler:
         # Navigation guidance (if detections available)
         if detections:
             nav_guidance = desc_gen.generate_navigation_guidance(detections)
-            if nav_guidance != "Clear path ahead" or self.config.verbosity == "detailed":
+            if nav_guidance != NO_HAZARD_MESSAGE or self.config.verbosity == "detailed":
                 outputs.append(
                     ScheduledOutput(
                         channel=self.config.preferred_channel,

@@ -13,6 +13,9 @@ ALERTS_PER_MINUTE_CAP = 12
 # Minimum interval (s) between non-emergency outputs; emergency can bypass.
 MIN_CHANNEL_INTERVAL_S = 0.3
 
+# Said when no hazard was found. Finding nothing is not evidence that the path is clear (SG-02).
+NO_HAZARD_MESSAGE = "No obstacles detected, path not confirmed"
+
 # Therapy subsystem: do not prompt when perception uncertainty is above this (fail-safe).
 THERAPY_UNCERTAINTY_SUPPRESS_THRESHOLD = 0.7
 # Max therapy prompts per minute to avoid overload (separate from hazard alerts).
