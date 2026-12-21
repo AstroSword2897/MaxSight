@@ -10,6 +10,8 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from ml.runtime_constants import CRITICAL_URGENCY_THRESHOLD
+
 logger = logging.getLogger(__name__)
 
 
@@ -466,7 +468,7 @@ def wrap_heads_with_killswitch(
 
 
 class UncertaintySuppressor:
-    """Ensures uncertainty suppresses potentially harmful actions."""
+    """Lowers confidence when uncertainty is high. Urgency is never lowered: unsure is not safe."""
 
     def __init__(
         self,
@@ -515,14 +517,6 @@ class UncertaintySuppressor:
             suppressed["confidence"] = suppressed["confidence"] * 0.0
         if "scores" in suppressed:
             suppressed["scores"] = suppressed["scores"] * 0.0
-        if "urgency" in suppressed:
-            if torch.is_tensor(suppressed["urgency"]):
-                suppressed["urgency"] = torch.zeros_like(suppressed["urgency"])
-            else:
-                suppressed["urgency"] = torch.tensor(0.0, device=next(
-                    (t.device for t in suppressed.values() if torch.is_tensor(t)),
-                    torch.device("cpu"),
-                ))
         return suppressed
 
     def _soft_suppress(
@@ -535,17 +529,6 @@ class UncertaintySuppressor:
             suppressed["confidence"] = suppressed["confidence"] * scale_factor
         if "scores" in suppressed:
             suppressed["scores"] = suppressed["scores"] * scale_factor
-        if "urgency" in suppressed:
-            if torch.is_tensor(suppressed["urgency"]):
-                suppressed["urgency"] = (suppressed["urgency"] * scale_factor).clamp(0, 3)
-            else:
-                suppressed["urgency"] = torch.tensor(
-                    max(0.0, float(suppressed["urgency"]) * scale_factor),
-                    device=next(
-                        (t.device for t in suppressed.values() if torch.is_tensor(t)),
-                        torch.device("cpu"),
-                    ),
-                )
         return suppressed
 
     def _graded_suppress(
@@ -664,6 +647,9 @@ class SafetyChecker:
             confidence = filtered["confidence"]
             if torch.is_tensor(confidence):
                 mask = confidence >= self.min_confidence_for_action
+                urgency = filtered.get("urgency")
+                if torch.is_tensor(urgency) and urgency.shape == mask.shape:
+                    mask = mask | (urgency >= CRITICAL_URGENCY_THRESHOLD)
                 for key in ["boxes", "labels"]:
                     if key in filtered and mask.numel() == filtered[key].shape[0]:
                         filtered[key] = filtered[key][mask]
