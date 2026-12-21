@@ -51,6 +51,7 @@ T0_HEAD_MODULES = ("obj_head", "cls_head", "box_head", "distance_head", "urgency
 
 GRID_LOCATIONS = 196  # 14 x 14 at 224 x 224 input.
 IMAGE_SIZE = 224
+TRAINING_STEPS = 15  # one batch per epoch
 
 
 @pytest.fixture(scope="module")
@@ -167,7 +168,7 @@ def test_t0_loss_reaches_the_weights_of_every_head_and_the_backbone(t0_model, t0
     t0_model.zero_grad(set_to_none=True)
 
 
-def test_t0_training_updates_every_head_and_lowers_the_loss(t0_model, t0_loss, tmp_path) -> None:
+def test_t0_training_updates_every_head_and_halves_the_loss(t0_model, t0_loss, tmp_path) -> None:
     """The real T0 path: ProductionTrainLoop, its AdamW optimizer, gradient clipping."""
     torch.manual_seed(4)
     images = torch.rand(2, 3, IMAGE_SIZE, IMAGE_SIZE)
@@ -181,7 +182,7 @@ def test_t0_training_updates_every_head_and_lowers_the_loss(t0_model, t0_loss, t
         train_loader=DataLoader(TensorDataset(images), batch_size=2, collate_fn=collate),
         loss_fn=t0_loss,
         device="cpu",
-        num_epochs=3,
+        num_epochs=TRAINING_STEPS,
         learning_rate=1.5e-3,  # t0_baseline.yaml
         checkpoint_dir=str(tmp_path / "ckpt"),
         use_mixed_precision=False,
@@ -189,13 +190,12 @@ def test_t0_training_updates_every_head_and_lowers_the_loss(t0_model, t0_loss, t
         num_classes=622,
         logger=logging.getLogger("test_t0_loss_heads"),
     )
-    loop.model.eval()  # train_epoch() switches to train(); the per-epoch comparison needs no noise.
     before = {
         name: [p.detach().clone() for p in getattr(t0_model, name).parameters()]
         for name in T0_HEAD_MODULES
     }
 
-    epoch_losses = [loop.train_epoch(epoch) for epoch in range(3)]
+    epoch_losses = [loop.train_epoch(epoch) for epoch in range(TRAINING_STEPS)]
 
     for stats in epoch_losses:
         assert stats["processed_batches"] == 1 and stats["skipped_batches"] == 0, stats
@@ -205,7 +205,9 @@ def test_t0_training_updates_every_head_and_lowers_the_loss(t0_model, t0_loss, t
         assert changed > 0.0, f"{name} parameters did not change"
     losses = [stats["loss"] for stats in epoch_losses]
     assert all(loss > 1e-3 for loss in losses), losses  # A real loss, not the old 1e-8 term.
-    assert losses[-1] < losses[0], losses
+    # The loss rises for the first few steps and dropout adds noise, so compare averages. Three
+    # seeds measured over 30 steps all fell by more than 75%.
+    assert sum(losses[-5:]) / 5 < 0.5 * sum(losses[:3]) / 3, losses
 
 
 # --- missing or unexpected heads are rejected, never skipped ---------------------------------
