@@ -93,8 +93,6 @@ class DistanceZoneLoss(nn.Module):
             weight=self.class_weights if isinstance(self.class_weights, torch.Tensor) else None,
             reduction="mean",
         )
-        if torch.isnan(ce_loss).any() or torch.isinf(ce_loss).any():
-            return torch.zeros((), device=predictions.device, dtype=predictions.dtype)
         return ce_loss
 
 
@@ -126,10 +124,7 @@ class UrgencyLoss(nn.Module):
         p = F.softmax(pred_valid, dim=-1)
         p_t = p.gather(1, tgt_valid.unsqueeze(-1)).squeeze(-1)
         focal_weight = self.alpha * (1 - p_t).clamp(min=1e-6) ** self.gamma
-        loss = (focal_weight * ce_loss).mean()
-        if torch.isnan(loss).any() or torch.isinf(loss).any():
-            return torch.zeros((), device=predictions.device, dtype=predictions.dtype)
-        return loss
+        return (focal_weight * ce_loss).mean()
 
 
 class UncertaintyLoss(nn.Module):

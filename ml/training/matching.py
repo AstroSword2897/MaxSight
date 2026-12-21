@@ -365,7 +365,8 @@ def build_matched_pred_targets(
             continue
 
         target_objectness[i, pred_idx] = 1.0
-        gt_dist_valid = targets["distance"][i][valid_gt].long().clamp(0, 2)
+        # -1 marks an object without a distance label. It must stay -1: clamping it to 0 would mean "near".
+        gt_dist_valid = targets["distance"][i][valid_gt].long().clamp(-1, 2)
 
         matched_pred_cls.append(pred_logits[i][pred_idx])
         matched_gt_cls.append(gt_labels_valid[gt_idx])

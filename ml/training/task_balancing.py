@@ -8,6 +8,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ml.training.losses import MultiHeadLoss
+
 logger = logging.getLogger(__name__)
 
 
@@ -228,7 +230,20 @@ class PerHeadLossMonitor:
 
 
 class GradNormMultiHeadLoss(nn.Module):
-    """Multi-head loss combiner with GradNorm for adaptive task balancing."""
+    """MultiHeadLoss with task weights that GradNorm adjusts.
+
+    The head losses, and the errors for a missing output or target, come from MultiHeadLoss. Every
+    ``update_interval`` training steps, each task's gradient norm on the shared layers is compared with
+    ``mean_norm * (loss / first_loss) ** alpha``, and its weight moves towards that target by at most 0.1%,
+    within [0.1, 10]. This is a multiplicative rule, not an optimizer step: the weights are constants in the
+    total loss, so the main optimizer never changes them.
+
+    A task without labels in a batch has no gradient. It adds nothing, and its weight stays as it is.
+    """
+
+    MAX_RELATIVE_CHANGE = 0.1
+    STEP_SIZE = 0.01
+    WEIGHT_RANGE = (0.1, 10.0)
 
     def __init__(
         self,
@@ -239,304 +254,28 @@ class GradNormMultiHeadLoss(nn.Module):
         initial_weights: dict[str, float] | None = None,
     ):
         super().__init__()
-        self.head_losses = nn.ModuleDict(head_losses)
+        self._multi_head = MultiHeadLoss(head_losses)
         self.head_names = list(head_losses.keys())
-        self.num_heads = len(head_losses)
+        self.num_heads = len(self.head_names)
         self.alpha = alpha
         self.update_interval = update_interval
-
-        if initial_weights is None:
-            initial_weights = {name: 1.0 for name in self.head_names}
-
-        initial_weights_tensor = torch.tensor(
-            [initial_weights.get(name, 1.0) for name in self.head_names], dtype=torch.float32
+        weights = initial_weights or {}
+        self.task_weights = nn.Parameter(
+            torch.tensor([float(weights.get(name, 1.0)) for name in self.head_names]), requires_grad=False
         )
-        self.task_weights = nn.Parameter(initial_weights_tensor)
-
+        # Each task's loss at its first update; 0 until the task has had labels.
         self.register_buffer("initial_losses", torch.zeros(self.num_heads))
-        self.register_buffer("loss_history", torch.zeros(self.num_heads))
-        self.initialized = False
         self.shared_params = shared_params
         self.iteration = 0
-        self._nan_warned_heads: set = set()  # Debounce nan/inf warnings per head.
 
-    def set_shared_params(self, shared_params: list[nn.Parameter]):
-        """Set shared parameters for gradient norm computation."""
+    @property
+    def head_losses(self) -> nn.ModuleDict:
+        """The loss module of each task."""
+        return self._multi_head.loss_functions
+
+    def set_shared_params(self, shared_params: list[nn.Parameter]) -> None:
+        """Set the layers on which the tasks' gradient norms are compared."""
         self.shared_params = shared_params
-
-    OUTPUT_KEY_MAP = {
-        "objectness": "objectness",
-        "classification": "classifications",
-        "box": "boxes",
-        "distance": "distance_zones",
-        "urgency": "urgency_scores",
-        "temporal_consistency": "temporal_consistency",
-        "flicker": "flicker",
-    }
-    TARGET_KEY_MAP = {
-        "objectness": "objectness",  # Batch may not have; build from labels or skip.
-        "classification": "labels",
-        "box": "boxes",
-        "distance": "distance",
-        "urgency": "urgency",
-        "temporal_consistency": "temporal_consistency",
-        "flicker": "flicker",
-    }
-
-    def compute_head_losses(
-        self, outputs: dict[str, torch.Tensor], targets: dict[str, torch.Tensor]
-    ) -> dict[str, torch.Tensor]:
-        """Compute losses for all heads. Uses Hungarian matching to align detection pred/targets, then per-head losses."""
-        head_loss_dicts = {}
-        device = next(
-            (t.device for t in outputs.values() if torch.is_tensor(t)), torch.device("cpu")
-        )
-        aligned_pred, aligned_target = None, None
-        if (
-            "boxes" in outputs
-            and "classifications" in outputs
-            and "boxes" in targets
-            and "labels" in targets
-            and outputs["boxes"].dim() == 3
-            and targets["boxes"].dim() == 3
-        ):
-            try:
-                from ml.training.matching import build_matched_pred_targets
-
-                aligned_pred, aligned_target = build_matched_pred_targets(outputs, targets)
-            except Exception as e:
-                logger.warning(f"Matching failed, using direct keys: {e}")
-
-        for head_name, loss_fn in self.head_losses.items():
-            try:
-                pred, targ = None, None
-                if head_name == "objectness" and aligned_pred is not None and aligned_target is not None:
-                    pred = outputs.get("objectness_logits", aligned_pred.get("objectness"))
-                    targ = aligned_target.get("objectness")
-                elif head_name == "classification" and aligned_pred is not None and aligned_target is not None:
-                    pred = aligned_pred.get("classification")
-                    targ = aligned_target.get("labels")
-                    if pred is not None and pred.numel() == 0:
-                        # Create zero loss with requires_grad=True for GradNorm compatibility.
-                        zero_loss = torch.tensor(0.0, device=device, requires_grad=True)
-                        head_loss_dicts[head_name] = {"loss": zero_loss}
-                        continue
-                    # ClassificationLoss expects [B, N, C] and [B, N]; matched are [N, C] and [N].
-                    if pred is not None and targ is not None and pred.dim() == 2:
-                        pred = pred.unsqueeze(0)
-                        targ = targ.unsqueeze(0)
-                elif head_name == "box" and aligned_pred is not None and aligned_target is not None:
-                    pred = aligned_pred.get("box")
-                    targ = aligned_target.get("boxes")
-                    if pred is not None and pred.numel() == 0:
-                        # Create zero loss with requires_grad=True for GradNorm compatibility.
-                        zero_loss = torch.tensor(0.0, device=device, requires_grad=True)
-                        head_loss_dicts[head_name] = {"loss": zero_loss}
-                        continue
-                elif head_name == "distance" and aligned_pred is not None and aligned_target is not None:
-                    pred = aligned_pred.get("distance")
-                    targ = aligned_target.get("distance")
-                    if pred is not None and pred.numel() == 0:
-                        # Create zero loss with requires_grad=True for GradNorm compatibility.
-                        zero_loss = torch.tensor(0.0, device=device, requires_grad=True)
-                        head_loss_dicts[head_name] = {"loss": zero_loss}
-                        continue
-                elif head_name == "urgency":
-                    pred = outputs.get("urgency_scores")
-                    targ = targets.get("urgency")
-
-                if pred is None or targ is None:
-                    out_key = self.OUTPUT_KEY_MAP.get(head_name, head_name)
-                    targ_key = self.TARGET_KEY_MAP.get(head_name, head_name)
-                    pred = (
-                        outputs.get(out_key)
-                        if isinstance(outputs.get(out_key), torch.Tensor)
-                        else None
-                    )
-                    targ = (
-                        targets.get(targ_key)
-                        if isinstance(targets.get(targ_key), torch.Tensor)
-                        else None
-                    )
-                if pred is None or targ is None:
-                    # Create zero loss with requires_grad=True for GradNorm compatibility.
-                    zero_loss = torch.tensor(0.0, device=device, requires_grad=True)
-                    head_loss_dicts[head_name] = {"loss": zero_loss}
-                    continue
-                # ObjectnessLoss expects logits. Without them, recover them from the sigmoid scores,
-                # which loses the gradient wherever the score has saturated.
-                if (
-                    head_name == "objectness"
-                    and "objectness_logits" not in outputs
-                    and pred.dtype == torch.float32
-                    and pred.min() >= 0
-                    and pred.max() <= 1
-                ):
-                    pred = torch.logit(torch.clamp(pred, 1e-4, 1.0 - 1e-4))
-                loss = loss_fn(pred, targ)
-                if torch.is_tensor(loss):
-                    head_loss_dicts[head_name] = {"loss": loss}
-                elif isinstance(loss, dict) and "loss" in loss:
-                    head_loss_dicts[head_name] = loss
-                else:
-                    # Create zero loss with requires_grad=True for GradNorm compatibility.
-                    zero_loss = torch.tensor(0.0, device=device, requires_grad=True)
-                    head_loss_dicts[head_name] = {"loss": zero_loss}
-            except Exception as e:
-                logger.warning(f"Failed to compute loss for {head_name}: {e}")
-                # Create zero loss with requires_grad=True for GradNorm compatibility.
-                zero_loss = torch.tensor(0.0, device=device, requires_grad=True)
-                head_loss_dicts[head_name] = {"loss": zero_loss}
-        return head_loss_dicts
-
-    def compute_gradient_norms(
-        self, model: nn.Module, head_losses: dict[str, torch.Tensor]
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute gradient norms for each head on shared parameters."""
-        if self.shared_params is None:
-            self.shared_params = []
-            for name, param in model.named_parameters():
-                if any(
-                    bb_name in name
-                    for bb_name in [
-                        "backbone",
-                        "resnet",
-                        "conv1",
-                        "bn1",
-                        "layer1",
-                        "layer2",
-                        "layer3",
-                        "layer4",
-                        "fpn",
-                    ]
-                ):
-                    if param.requires_grad:
-                        self.shared_params.append(param)
-
-        if len(self.shared_params) == 0:
-            logger.warning("No shared parameters found, skipping GradNorm")
-            head_loss_list = [head_losses[name] for name in self.head_names]
-            return torch.stack(head_loss_list), torch.ones(
-                self.num_heads, device=head_loss_list[0].device
-            )
-
-        weighted_losses = []
-        for i, head_name in enumerate(self.head_names):
-            loss = head_losses[head_name]
-            # Ensure loss requires grad for GradNorm computation.
-            if torch.is_tensor(loss) and not loss.requires_grad:
-                loss = loss.detach().requires_grad_(True)
-            weighted_loss = self.task_weights[i] * loss
-            weighted_losses.append(weighted_loss)
-
-        weighted_losses_tensor = torch.stack(weighted_losses)
-        gradient_norms = []
-
-        for i, weighted_loss in enumerate(weighted_losses):
-            # Ensure weighted_loss requires grad before backward pass.
-            if not weighted_loss.requires_grad:
-                logger.warning(
-                    f"Head {self.head_names[i]} loss does not require grad, skipping gradient norm computation"
-                )
-                gradient_norms.append(0.0)
-                continue
-
-            model.zero_grad()
-            if weighted_loss.dtype == torch.float16:
-                weighted_loss = weighted_loss.clone().float()
-            try:
-                weighted_loss.backward(retain_graph=True)
-            except RuntimeError as e:
-                if "inplace operation" in str(e) or "version" in str(e):
-                    logger.warning(
-                        f"GradNorm backward failed for head {self.head_names[i]} due to inplace operation: {e}. "
-                        "This may indicate mixed precision or inplace ops in the model. Skipping this head."
-                    )
-                    gradient_norms.append(0.0)
-                    continue
-                else:
-                    raise
-
-            grad_norm = 0.0
-            for param in self.shared_params:
-                if param.grad is not None:
-                    # Use detach() to avoid inplace operation issues.
-                    grad_norm += param.grad.detach().norm(p=2) ** 2
-            grad_norm = grad_norm**0.5
-            if torch.is_tensor(grad_norm):
-                grad_norm = grad_norm.item()
-            gradient_norms.append(grad_norm)
-
-        model.zero_grad()
-        gradient_norms_tensor = torch.tensor(
-            gradient_norms, device=weighted_losses_tensor.device, dtype=weighted_losses_tensor.dtype
-        )
-        return weighted_losses_tensor, gradient_norms_tensor
-
-    def update_task_weights(
-        self, head_losses: dict[str, torch.Tensor], gradient_norms: torch.Tensor
-    ) -> dict[str, float]:
-        """Update task weights using GradNorm algorithm. On MPS, GradNorm math runs on CPU to avoid unsupported ops; weights are then copied back."""
-        orig_device = self.task_weights.device
-        use_cpu_fallback = orig_device.type == "mps"
-        if use_cpu_fallback:
-            gradient_norms = gradient_norms.detach().cpu()
-
-        if not self.initialized:
-            head_loss_list = [head_losses[name] for name in self.head_names]
-            self.initial_losses = torch.stack(
-                [
-                    loss.detach() if torch.is_tensor(loss) else torch.tensor(loss)
-                    for loss in head_loss_list
-                ]
-            )
-            if use_cpu_fallback:
-                self.initial_losses = self.initial_losses.cpu()
-            self.initial_losses = self.initial_losses.to(gradient_norms.device)
-            self.initialized = True
-            return {}
-
-        head_loss_list = [head_losses[name] for name in self.head_names]
-        current_losses = torch.stack(
-            [
-                loss.detach() if torch.is_tensor(loss) else torch.tensor(loss)
-                for loss in head_loss_list
-            ]
-        )
-        current_losses = current_losses.to(gradient_norms.device)
-        init_losses = self.initial_losses.to(gradient_norms.device)
-
-        relative_losses = current_losses / (init_losses + 1e-8)
-        avg_grad_norm = gradient_norms.mean()
-        relative_inverse_rates = relative_losses**self.alpha
-        target_grad_norms = avg_grad_norm * relative_inverse_rates
-        gradnorm_loss = F.l1_loss(gradient_norms, target_grad_norms)
-
-        weight_updates = (target_grad_norms - gradient_norms) / (gradient_norms + 1e-8)
-        weight_updates = torch.clamp(weight_updates, -0.1, 0.1)
-
-        with torch.no_grad():
-            weights = self.task_weights.data.to(gradient_norms.device)
-            weights = weights * (1.0 + 0.01 * weight_updates)
-            weights = torch.clamp(weights, 0.1, 10.0)
-            self.task_weights.data = weights.to(orig_device)
-            if use_cpu_fallback:
-                self.initial_losses = init_losses.to(orig_device)
-
-        metrics = {
-            "gradnorm_loss": gradnorm_loss.item(),
-            "avg_grad_norm": avg_grad_norm.item(),
-            "task_weights": {
-                name: self.task_weights[i].item() for i, name in enumerate(self.head_names)
-            },
-            "relative_losses": {
-                name: relative_losses[i].item() for i, name in enumerate(self.head_names)
-            },
-            "gradient_norms": {
-                name: gradient_norms[i].item() for i, name in enumerate(self.head_names)
-            },
-        }
-        return metrics
 
     def forward(
         self,
@@ -544,60 +283,66 @@ class GradNormMultiHeadLoss(nn.Module):
         targets: dict[str, torch.Tensor],
         model: nn.Module | None = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
-        """Compute combined multi-head loss with GradNorm balancing."""
-        self.iteration += 1
+        """Return the weighted total and metrics. Pass ``model`` in training to let GradNorm update."""
+        result = self._multi_head(outputs, targets)
+        losses = [result[name] for name in self.head_names]
 
-        head_loss_dicts = self.compute_head_losses(outputs, targets)
-        device = next(
-            (t.device for t in outputs.values() if torch.is_tensor(t)), torch.device("cpu")
-        )
-        head_losses = {}
-        for name, loss_dict in head_loss_dicts.items():
-            loss = loss_dict.get("loss", None)
-            if loss is None:
-                loss = torch.tensor(0.0, device=device, requires_grad=True)
-            elif torch.is_tensor(loss) and not loss.requires_grad:
-                # If loss doesn't require grad, create a new tensor that does.
-                loss = loss.detach().requires_grad_(True)
-            elif not torch.is_tensor(loss):
-                loss = torch.tensor(float(loss), device=device, requires_grad=True)
-            head_losses[name] = loss
+        gradnorm_metrics: dict[str, Any] = {}
+        if model is not None:
+            self.iteration += 1
+            # A non-finite loss reaches the caller, which skips the batch. It must not move the weights.
+            finite = all(bool(torch.isfinite(loss)) for loss in losses)
+            if finite and self.iteration % self.update_interval == 0:
+                gradnorm_metrics = self._update_task_weights(losses, model)
 
-        for name in list(head_losses.keys()):
-            l = head_losses[name]
-            if torch.is_tensor(l) and (torch.isnan(l) | torch.isinf(l)).any().item():
-                if name not in self._nan_warned_heads:
-                    logger.warning(
-                        "GradNorm: head %r produced nan/inf loss, using 0 for this step (check data or loss for this head)",
-                        name,
-                    )
-                    self._nan_warned_heads.add(name)
-                head_losses[name] = torch.tensor(0.0, device=device, requires_grad=True)
-
-        gradnorm_metrics = {}
-        if model is not None and self.iteration % self.update_interval == 0:
-            try:
-                weighted_losses, gradient_norms = self.compute_gradient_norms(model, head_losses)
-                gradnorm_metrics = self.update_task_weights(head_losses, gradient_norms)
-            except Exception as e:
-                logger.warning(f"GradNorm update failed: {e}")
-
-        total_loss = torch.tensor(0.0, device=device)
-        for i, head_name in enumerate(self.head_names):
-            if head_name in head_losses:
-                weighted_loss = self.task_weights[i] * head_losses[head_name]
-                total_loss = total_loss + weighted_loss
-
+        total = sum(weight * loss for weight, loss in zip(self.task_weights, losses, strict=True))
         metrics = {
-            "total_loss": total_loss.item(),
-            "head_losses": {
-                name: loss.item() if torch.is_tensor(loss) else loss
-                for name, loss in head_losses.items()
-            },
+            "total_loss": total.item(),
+            "head_losses": {name: loss.item() for name, loss in zip(self.head_names, losses, strict=True)},
             **gradnorm_metrics,
         }
+        return total, metrics
 
-        return total_loss, metrics
+    def _gradient_norm(self, loss: torch.Tensor, shared: list[nn.Parameter]) -> torch.Tensor:
+        """Norm of one loss's gradient on the shared layers. Leaves every ``.grad`` untouched."""
+        grads = torch.autograd.grad(loss, shared, retain_graph=True, allow_unused=True)
+        norms = [g.detach().norm() for g in grads if g is not None]
+        return torch.stack(norms).norm() if norms else loss.new_zeros(())
+
+    def _update_task_weights(self, losses: list[torch.Tensor], model: nn.Module) -> dict[str, Any]:
+        """Apply the GradNorm rule to every task that has a gradient on the shared layers."""
+        candidates = self.shared_params if self.shared_params is not None else list(model.parameters())
+        shared = [p for p in candidates if p.requires_grad]
+        if not shared:
+            return {}
+        values = torch.stack([loss.detach().float() for loss in losses]).to(self.task_weights.device)
+        raw_norms = [
+            self._gradient_norm(loss, shared).float() if loss.requires_grad else loss.new_zeros(()).float()
+            for loss in losses
+        ]
+        norms = self.task_weights * torch.stack(raw_norms).to(self.task_weights.device)
+        labelled = (values > 0) & (norms > 0)
+        started = labelled & (self.initial_losses > 0)
+        self.initial_losses = torch.where(labelled & ~started, values, self.initial_losses)
+
+        metrics: dict[str, Any] = {}
+        if started.any():
+            relative = torch.where(started, values / self.initial_losses.clamp(min=1e-12), torch.ones_like(values))
+            target = norms[started].mean() * relative**self.alpha
+            change = ((target - norms) / norms.clamp(min=1e-12)).clamp(
+                -self.MAX_RELATIVE_CHANGE, self.MAX_RELATIVE_CHANGE
+            )
+            updated = (self.task_weights * (1.0 + self.STEP_SIZE * change)).clamp(*self.WEIGHT_RANGE)
+            with torch.no_grad():
+                self.task_weights.copy_(torch.where(started, updated, self.task_weights))
+            metrics = {
+                "gradnorm_loss": (norms - target)[started].abs().mean().item(),
+                "avg_grad_norm": norms[started].mean().item(),
+                "relative_losses": dict(zip(self.head_names, relative.tolist(), strict=True)),
+                "task_weights": dict(zip(self.head_names, self.task_weights.tolist(), strict=True)),
+                "gradient_norms": dict(zip(self.head_names, norms.tolist(), strict=True)),
+            }
+        return metrics
 
 
 class GradNormStressIntegrator:

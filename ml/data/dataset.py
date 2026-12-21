@@ -12,6 +12,7 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 from ml.data.assistive_supervision import load_assistive_spec, object_distance_and_urgency
+from ml.data.sample_contract import UNLABELLED, scene_urgency
 from ml.models.maxsight_cnn import COCO_CLASSES
 from ml.utils.preprocessing import ImagePreprocessor
 
@@ -207,7 +208,7 @@ class MaxSightDataset(Dataset):
                 annotations[image_id] = {
                     "image_path": self.image_dir / ann.get("image_path", f"{image_id}.jpg"),
                     "objects": resolved_objects,
-                    "urgency": ann.get("urgency", 0),
+                    "urgency": ann.get("urgency", UNLABELLED),
                     "lighting": ann.get("lighting", "normal"),
                     "audio_path": ann.get("audio_path"),
                 }
@@ -333,19 +334,17 @@ class MaxSightDataset(Dataset):
                 box_tensor = torch.tensor([0.5, 0.5, 0.1, 0.1], dtype=torch.float32)
 
             boxes[i] = box_tensor
-            distance[i] = obj.get("distance", 1)
+            distance[i] = obj.get("distance", UNLABELLED)
 
         # Get scene urgency (max of all object urgencies)
-        urgency = ann.get("urgency", 0)
-        if objects:
-            urgency = max(urgency, max(obj.get("urgency", 0) for obj in objects))
+        urgency = scene_urgency(ann.get("urgency"), [obj.get("urgency") for obj in objects])
 
         # Build return dictionary.
         result = {
             "images": image_tensor,  # [3, H, W] preprocessed image.
             "labels": labels,  # [max_objects] class labels (padded)
             "boxes": boxes,
-            "urgency": torch.tensor(urgency, dtype=torch.long),  # Scene urgency (0-3)
+            "urgency": torch.tensor(urgency, dtype=torch.long),  # Scene urgency 0-3, or -1 when unlabelled.
             "distance": distance,
             "num_objects": torch.tensor(num_objs, dtype=torch.long),  # Valid object count.
             "lighting": lighting,  # Lighting condition string.
