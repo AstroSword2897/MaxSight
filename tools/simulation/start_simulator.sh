@@ -17,7 +17,7 @@ if [ $? -ne 0 ]; then
 fi
 
 # Change to simulator directory
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 
 # Start the simulator
 echo "🚀 Starting MaxSight Simulator..."
