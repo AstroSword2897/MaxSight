@@ -4,6 +4,7 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
 import torch
 
 # Add parent directory to path.
@@ -210,10 +211,25 @@ def test_rapid_inference():
     print(f"  Processed {num_inferences} inferences in {total_time:.2f}s")
     print(f"  Average time per inference: {avg_time * 1000:.2f}ms")
 
-    # Should complete without errors.
-    assert avg_time < 1.0, f"Average inference time {avg_time:.2f}s too slow"
-
     print("  PASSED: Model handles rapid inference")
+
+
+@pytest.mark.benchmark
+def test_inference_takes_under_a_second():
+    """Depends on the machine: a shared CI runner measured 1.05 s and failed an unrelated change."""
+    model = create_model()
+    model.eval()
+    image = torch.randn(1, 3, 224, 224)
+    runs = 10
+
+    with torch.no_grad():
+        model(image)  # warm-up
+        start = time.perf_counter()
+        for _ in range(runs):
+            model(image)
+        average = (time.perf_counter() - start) / runs
+
+    assert average < 1.0, f"Average inference time {average:.2f}s too slow"
 
 
 if __name__ == "__main__":
