@@ -10,3 +10,4 @@ referencing>=0.30
 rfc3339-validator>=0.1.4
 sentence-transformers>=2.0.0
 cryptography>=42.0.0  # Ed25519 model-artifact signatures (ml/runtime/stage_a/signature_contract.py)
+pytest-cov>=6.0

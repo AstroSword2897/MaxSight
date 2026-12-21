@@ -7,7 +7,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from . import pyg_compat
+
 try:
+    pyg_compat.apply()
     from torch_geometric.nn import MessagePassing
     from torch_geometric.utils import add_self_loops, softmax
 
