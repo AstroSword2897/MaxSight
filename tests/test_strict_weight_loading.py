@@ -187,6 +187,23 @@ def test_model_fn_loads_matching_checkpoint(tmp_path: Path, tiny_create_model):
     assert torch.equal(loaded.state_dict()["head.weight"].cpu(), state["head.weight"])
 
 
+def test_model_packaged_by_training_loads_in_the_endpoint(tmp_path: Path, tiny_create_model):
+    from ml.infra.inference_handler import model_fn
+    from ml.training.sagemaker_entry import package_model
+
+    state = _trained_state()
+    checkpoint = tmp_path / "ckpt" / "best_model.pt"
+    checkpoint.parent.mkdir()
+    write_atomic_torch(checkpoint, {"model_state_dict": state})
+    Path(f"{checkpoint}.provenance.json").write_text("{}", encoding="utf-8")
+
+    package_model(checkpoint, tmp_path / "model")
+
+    loaded = model_fn(str(tmp_path / "model"))["model"]
+    assert torch.equal(loaded.state_dict()["head.weight"].cpu(), state["head.weight"])
+    assert (tmp_path / "model" / "best.pt.provenance.json").is_file()
+
+
 # ── Export CLI ──────────────────────────────────────────────────────────────────
 
 

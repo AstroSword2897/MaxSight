@@ -19,7 +19,7 @@ This document is the canonical reference for the May 2026 production remediation
 
 ### Checkpoints
 
-- **Best checkpoint filename:** `best_model.pt` (local loop and SageMaker entrypoint).
+- **Best checkpoint filename:** `best_model.pt` in the checkpoint folder; the SageMaker entrypoint packages it as `best.pt`, the name the endpoint loads.
 - **Resume behavior:**
   - Missing checkpoint path → **raises** `FileNotFoundError` (ticket 402; it used to start fresh silently).
   - Corrupt or incompatible checkpoint → **raises** (does not silently continue).
