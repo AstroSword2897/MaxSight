@@ -548,7 +548,7 @@ jobs:
       junit-path: artifacts/unit-junit.xml
       commands: |
         set -euo pipefail
-        pytest tests/ -q --tb=short --maxfail=10 -m "not benchmark" --junitxml=artifacts/unit-junit.xml
+        pytest tests/ -q -rs --tb=short --maxfail=10 -m "not benchmark" --junitxml=artifacts/unit-junit.xml
         python scripts/infra/validate_train_loop_contracts.py
 
   unit-tests-py312:
@@ -570,8 +570,9 @@ jobs:
       commands: |
         set -euo pipefail
         export COVERAGE_CORE=sysmon
-        pytest tests/ -q --tb=short --maxfail=10 -m "not benchmark" \
-          --cov --cov-report=term --cov-report=xml:artifacts/coverage.xml \
+        # Measured at 51% in December 2026. This floor only stops it falling; the goal is 80%.
+        pytest tests/ -q -rs --tb=short --maxfail=10 -m "not benchmark" \
+          --cov --cov-report=term --cov-report=xml:artifacts/coverage.xml --cov-fail-under=50 \
           --junitxml=artifacts/unit-py312-junit.xml
 
   sagemaker-ops:

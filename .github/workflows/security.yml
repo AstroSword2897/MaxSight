@@ -38,6 +38,7 @@ jobs:
       - name: Set up Python CI
         uses: ./.github/actions/setup-python-ci
         with:
+          python-version: "3.12"  # zizmor needs 3.11+
           profile: security
 
       - name: actionlint (syntax, expressions, shellcheck on run blocks)
@@ -97,6 +98,7 @@ jobs:
       - name: Set up Python CI
         uses: ./.github/actions/setup-python-ci
         with:
+          python-version: "3.12"  # zizmor needs 3.11+
           profile: security
 
       - name: Resolve the versions pip would install
