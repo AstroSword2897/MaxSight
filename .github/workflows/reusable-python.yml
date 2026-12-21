@@ -74,8 +74,8 @@ jobs:
         shell: bash
     steps:
       - name: Checkout
-        # actions/checkout@v4.2.2
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        # actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 1
 
@@ -229,8 +229,8 @@ jobs:
 
       - name: Upload artifacts on failure
         if: failure() && inputs.artifact-name != '' && inputs.artifact-path != ''
-        # actions/upload-artifact@v4.6.2
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        # actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ inputs.artifact-name }}-failure
           path: ${{ inputs.artifact-path }}
@@ -239,8 +239,8 @@ jobs:
 
       - name: Upload artifacts (always)
         if: always() && inputs.upload-artifact-always && inputs.artifact-name != '' && inputs.artifact-path != ''
-        # actions/upload-artifact@v4.6.2
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        # actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ inputs.artifact-name }}
           path: ${{ inputs.artifact-path }}
