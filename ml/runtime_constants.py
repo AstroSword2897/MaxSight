@@ -72,18 +72,32 @@ def condition_mode_to_tensor_index(mode: str | None) -> int:
     return CONDITION_MODE_IDS.get(key, CONDITION_MODE_IDS["none"])
 
 
-def check_safety_gate_report(metrics: dict) -> tuple[bool, list[str]]:
-    """Return (all_passed, list of failed gate ids). metrics keys: hazard_recall, false_safe_rate, direction_correctness, distance_zone_accuracy."""
-    failed = []
-    if metrics.get("hazard_recall", 0) < HAZARD_RECALL_MIN:
-        failed.append("SG-01")
-    if metrics.get("false_safe_rate", 1.0) > FALSE_SAFE_RATE_MAX:
-        failed.append("SG-02")
-    if metrics.get("direction_correctness", 0) < DIRECTION_CORRECTNESS_MIN:
-        failed.append("SG-05")
-    if metrics.get("distance_zone_accuracy", 0) < DISTANCE_ZONE_ACCURACY_MIN:
-        failed.append("SG-06")
-    return (len(failed) == 0, failed)
+def is_rate(value: object) -> bool:
+    """True for a real number from 0 to 1. NaN fails: every comparison with it is false."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0.0 <= value <= 1.0
+
+
+def check_safety_gate_report(
+    metrics: dict,
+    *,
+    hazard_recall_min: float = HAZARD_RECALL_MIN,
+    false_safe_rate_max: float = FALSE_SAFE_RATE_MAX,
+    direction_correctness_min: float = DIRECTION_CORRECTNESS_MIN,
+    distance_zone_accuracy_min: float = DISTANCE_ZONE_ACCURACY_MIN,
+) -> tuple[bool, list[str]]:
+    """Return (all_passed, failed gate ids). A missing or unusable metric fails its gate."""
+    recall = metrics.get("hazard_recall")
+    false_safe = metrics.get("false_safe_rate")
+    direction = metrics.get("direction_correctness")
+    distance = metrics.get("distance_zone_accuracy")
+    passed = {
+        "SG-01": is_rate(recall) and recall >= hazard_recall_min,
+        "SG-02": is_rate(false_safe) and false_safe <= false_safe_rate_max,
+        "SG-05": is_rate(direction) and direction >= direction_correctness_min,
+        "SG-06": is_rate(distance) and distance >= distance_zone_accuracy_min,
+    }
+    failed = [gate for gate, ok in passed.items() if not ok]
+    return not failed, failed
 
 
 def filter_mvp_model_outputs(outputs: dict, *, training: bool = False) -> dict:
