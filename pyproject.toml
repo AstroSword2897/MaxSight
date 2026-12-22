@@ -71,6 +71,20 @@ source = ["ml", "app"]
 omit = ["tests/*", "scripts/research_archive/*"]
 
 [tool.coverage.report]
-fail_under = 0
+# Measured at 52.77% in December 2026. Raise it as coverage grows; CI refuses a lower value.
+fail_under = 52
 show_missing = true
+
+# Coverage rules checked by scripts/infra/check_coverage.py. Each safety-critical file needs 90%
+# on its own; new or changed lines need 80%. The alert files join this list with PR B.
+[tool.maxsight.coverage]
+safety_critical = [
+    "ml/infra/artifact_signing.py",
+    "ml/evaluation/safety_gates.py",
+    "ml/middleware/error_sanitizer.py",
+    "ml/runtime_constants.py",
+    "ml/runtime/stage_a/*.py",
+]
+safety_critical_minimum = 90
+changed_minimum = 80
 

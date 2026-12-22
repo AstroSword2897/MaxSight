@@ -179,6 +179,7 @@ jobs:
             ml_heavy:
               - 'ml/**'
               - 'tests/test_*.py'
+              - 'scripts/infra/check_coverage.py'
               - 'requirements.txt'
               - 'pyproject.toml'
             ops:
@@ -557,10 +558,17 @@ jobs:
       commands: |
         set -euo pipefail
         export COVERAGE_CORE=sysmon
-        # Measured at 51% in December 2026. This floor only stops it falling; the goal is 80%.
+        # The floor is fail_under in pyproject.toml; the goal is 80%.
         pytest tests/ -q -rs --tb=short --maxfail=10 -m "not benchmark" \
-          --cov --cov-report=term --cov-report=xml:artifacts/coverage.xml --cov-fail-under=50 \
-          --junitxml=artifacts/unit-junit.xml
+          --cov --cov-report=term --cov-report=xml:artifacts/coverage.xml \
+          --cov-report=json:artifacts/coverage.json --junitxml=artifacts/unit-junit.xml
+        # A pull request is checked out as a merge commit: its first parent is the base branch.
+        base_args=()
+        if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+          git fetch --quiet --no-tags --depth=2 origin "${GITHUB_SHA}"
+          base_args=(--base HEAD^1)
+        fi
+        python scripts/infra/check_coverage.py artifacts/coverage.json "${base_args[@]}"
         python scripts/infra/validate_train_loop_contracts.py
 
   unit-tests-py313:

@@ -267,8 +267,9 @@ jobs:
           set -euo pipefail
           mkdir -p artifacts
           # phase0 / production_remediation live under ci.yml (drift / unit / ops).
+          # One file's coverage of two folders: the repository floor applies only to the full suite.
           pytest tests/test_therapy_safety.py \
-            --cov=ml/therapy --cov=ml/runtime \
+            --cov=ml/therapy --cov=ml/runtime --cov-fail-under=0 \
             --cov-report=term-missing \
             --cov-report=xml:artifacts/coverage.xml \
             -q --junitxml=artifacts/therapy-junit.xml
