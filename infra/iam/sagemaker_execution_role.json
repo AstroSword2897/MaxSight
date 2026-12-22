@@ -1,7 +1,8 @@
 {
   "_comment": [
-    "SageMaker training execution role stub. Replace {{ACCOUNT_ID}}, {{DATA_BUCKET}}, {{ARTIFACT_BUCKET}}, {{REGION}} before applying.",
-    "Least privilege: read datasets, write training artifacts, write job logs."
+    "SageMaker training execution role stub. Replace {{ACCOUNT_ID}}, {{DATA_BUCKET}}, {{ARTIFACT_BUCKET}}, {{REGION}}, {{ECR_REPOSITORY}} before applying.",
+    "Least privilege: read datasets, write training artifacts, pull the MaxSight image from its one ECR repository, write job logs.",
+    "ecr:GetAuthorizationToken has no resource-level permissions, so its Resource must be *."
   ],
   "trust_policy": {
     "Version": "2012-10-17",
@@ -16,7 +17,12 @@
        "Resource": ["arn:aws:s3:::{{DATA_BUCKET}}", "arn:aws:s3:::{{DATA_BUCKET}}/*"]},
       {"Sid": "WriteArtifacts", "Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"],
        "Resource": ["arn:aws:s3:::{{ARTIFACT_BUCKET}}/*"]},
-      {"Sid": "JobLogs", "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+      {"Sid": "PullImageToken", "Effect": "Allow", "Action": ["ecr:GetAuthorizationToken"], "Resource": "*"},
+      {"Sid": "PullImage", "Effect": "Allow",
+       "Action": ["ecr:BatchCheckLayerAvailability", "ecr:GetDownloadUrlForLayer", "ecr:BatchGetImage"],
+       "Resource": ["arn:aws:ecr:{{REGION}}:{{ACCOUNT_ID}}:repository/{{ECR_REPOSITORY}}"]},
+      {"Sid": "JobLogs", "Effect": "Allow",
+       "Action": ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:DescribeLogStreams", "logs:PutLogEvents"],
        "Resource": ["arn:aws:logs:{{REGION}}:{{ACCOUNT_ID}}:log-group:/aws/sagemaker/*"]}
     ]
   }

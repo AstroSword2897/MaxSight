@@ -96,7 +96,8 @@ def test_required_iam_stubs_exist_and_pass_policy_check():
         assert (REPO / "infra" / "iam" / name).is_file(), name
     report = validate_iam_stubs()
     assert report.valid, report.errors
-    assert report.checked_files == len(REQUIRED_IAM_FILES)
+    # Every policy in infra/iam is checked, not only the required ones.
+    assert report.checked_files == len(list((REPO / "infra" / "iam").glob("*.json")))
 
 
 def test_iam_stubs_contain_no_wildcard_actions():
