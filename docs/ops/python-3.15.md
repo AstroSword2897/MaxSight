@@ -28,6 +28,8 @@ A row that says "Runs in CI" counts as proven only for a commit where that job i
 
 | Date | System | Python | Commit | Passed | Failed |
 |---|---|---|---|---|---|
+| 2026-12-21 | macOS, with the coverage rules and simulator fixes, clean install from the lock file | 3.15.3 | `2f72888` | 1,582 | 0 |
+| 2026-12-21 | macOS, with the coverage rules and simulator fixes, clean install from the lock file | 3.13.3 | `2f72888` | 1,579 | 0 |
 | 2026-12-21 | macOS, after the migration, clean install from the lock file | 3.15.3 | `7cd1add` | 1,551 | 0 |
 | 2026-12-21 | macOS, after the migration, clean install from the lock file | 3.13.3 | `7cd1add` | 1,548 | 0 |
 | 2026-12-21 | macOS, before the migration, workaround applied from outside the repository | 3.15.3 | `22d5bd9` | 1,516 | 0 |
