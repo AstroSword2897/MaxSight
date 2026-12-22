@@ -117,6 +117,9 @@ def test_coco_records_carry_the_schema_fields():
     ("http://creativecommons.org/licenses/by/2.0/", "CC-BY-2.0"),
     ("http://flickr.com/commons/usage/", "flickr-no-known-copyright-restrictions"),
     ("http://www.usa.gov/copyright.shtml", "us-government-work"),
+    ("http://example.com/creativecommons.org/licenses/by/2.0/", ""),
+    ("http://creativecommons.org.example.com/licenses/by/2.0/", ""),
+    ("http://example.com/flickr.com/commons/usage/", ""),
     ("", ""),
 ])
 def test_coco_licence_urls_become_licence_ids(url, expected):

@@ -1,10 +1,13 @@
 # MaxSight - Python Dependencies
-# Python 3.10.19 (Homebrew - Native arm64)
+# Python 3.15. Also installs on 3.13, which the Core ML export needs (environment-export.yml).
+# Exact versions with hashes are in requirements-lock/. After a change here, run
+# scripts/infra/update_locks.sh.
 
 # Core ML Framework
-torch>=2.9.1
-torchvision>=0.24.1
-torchaudio>=2.9.1
+# torch 2.16 removed torch.jit.script, trace, save and load, which the export code uses.
+torch==2.15.0
+torchvision==0.29.2
+torchaudio==2.11.1
 
 # Data Processing
 numpy>=2.2.6
@@ -27,7 +30,8 @@ faiss-cpu>=1.7.4
 redis>=5.0.0
 
 # Scene-graph GNN path
-torch-geometric>=2.4.0
+# Exact: ml/models/scene_graph/pyg_compat.py patches this version on Python 3.15.
+torch-geometric==2.8.1
 
 # Artifact signing
 cryptography>=42.0.0  # Ed25519 model-artifact signatures (ml/runtime/stage_a/signature_contract.py)
@@ -62,5 +66,5 @@ flask-cors>=4.0.0
 
 # AWS / SageMaker ops + integration (required for scripts/ops/* and optional registry sync)
 boto3
-sagemaker
+sagemaker>=2.257,<3  # 3.x removed the estimator and model classes used here
 

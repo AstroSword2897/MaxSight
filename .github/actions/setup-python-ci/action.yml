@@ -5,35 +5,39 @@ inputs:
   python-version:
     description: Python version
     required: false
-    default: "3.10"
+    default: "3.15"
   profile:
-    description: "Dependency profile: lint|contracts|drift|ops|torch-cpu|torch-cpu-full"
+    description: "Dependency profile: lint|security|contracts|drift|ops|torch-cpu|torch-cpu-full"
     required: true
 
 runs:
   using: composite
   steps:
     - name: Set up Python
-      # actions/setup-python@v5.6.0
-      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      # actions/setup-python@v7.1.0
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
       with:
         python-version: ${{ inputs.python-version }}
         cache: pip
         cache-dependency-path: |
           requirements.txt
           requirements-ci/lint.txt
+          requirements-ci/security.txt
           requirements-ci/contracts.txt
           requirements-ci/drift.txt
           requirements-ci/ops.txt
           requirements-ci/torch-cpu.txt
+          requirements-lock/cpu.txt
           .github/actions/setup-python-ci/action.yml
 
     - name: Upgrade pip
       shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
       run: |
         set -euo pipefail
         python -m pip install --upgrade pip
-        echo "profile=${{ inputs.profile }}" >> "$GITHUB_STEP_SUMMARY"
+        echo "profile=$PROFILE" >> "$GITHUB_STEP_SUMMARY"
 
     - name: Install profile dependencies
       shell: bash
@@ -45,6 +49,9 @@ runs:
           lint)
             pip install -r requirements-ci/lint.txt
             ;;
+          security)
+            pip install -r requirements-ci/security.txt
+            ;;
           contracts)
             pip install -r requirements-ci/contracts.txt
             ;;
@@ -55,14 +62,13 @@ runs:
             pip install -r requirements-ci/ops.txt
             ;;
           torch-cpu)
-            pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
+            # Slim, but with the same torch versions as the full install.
+            grep -E '^torch(vision|audio)?==' requirements.txt > /tmp/torch.txt
+            pip install -r /tmp/torch.txt --index-url https://download.pytorch.org/whl/cpu
             pip install -r requirements-ci/torch-cpu.txt
             ;;
           torch-cpu-full)
-            pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
-            pip install --no-deps -r requirements.txt || pip install -r requirements.txt
-            pip install -r requirements-ci/torch-cpu.txt
-            pip install pytest pytest-cov
+            pip install --only-binary :all: --require-hashes -r requirements-lock/cpu.txt
             ;;
           *)
             echo "Unknown profile: $PROFILE" >&2

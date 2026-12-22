@@ -12,7 +12,7 @@ on:
       python-version:
         type: string
         required: false
-        default: "3.10"
+        default: "3.15"
       profile:
         description: "lint|contracts|drift|ops|torch-cpu|torch-cpu-full"
         type: string
@@ -74,10 +74,11 @@ jobs:
         shell: bash
     steps:
       - name: Checkout
-        # actions/checkout@v4.2.2
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        # actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Validate profile input
         env:
@@ -109,6 +110,8 @@ jobs:
         env:
           GATE_COMMANDS: ${{ inputs.commands }}
           GATE_NAME: ${{ inputs.name }}
+          GATE_PROFILE: ${{ inputs.profile }}
+          GATE_JUNIT: ${{ inputs.junit-path }}
         run: |
           set -euo pipefail
           printf '%s\n' "$GATE_COMMANDS" > /tmp/gate-commands.sh
@@ -124,8 +127,8 @@ jobs:
           {
             echo "## ${GATE_NAME}"
             echo ""
-            echo "- profile: \`${{ inputs.profile }}\`"
-            echo "- junit: \`${{ inputs.junit-path }}\`"
+            echo "- profile: \`${GATE_PROFILE}\`"
+            echo "- junit: \`${GATE_JUNIT}\`"
             echo ""
             echo '```bash'
             cat /tmp/gate-commands.sh
@@ -229,8 +232,8 @@ jobs:
 
       - name: Upload artifacts on failure
         if: failure() && inputs.artifact-name != '' && inputs.artifact-path != ''
-        # actions/upload-artifact@v4.6.2
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        # actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ inputs.artifact-name }}-failure
           path: ${{ inputs.artifact-path }}
@@ -239,8 +242,8 @@ jobs:
 
       - name: Upload artifacts (always)
         if: always() && inputs.upload-artifact-always && inputs.artifact-name != '' && inputs.artifact-path != ''
-        # actions/upload-artifact@v4.6.2
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        # actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ inputs.artifact-name }}
           path: ${{ inputs.artifact-path }}

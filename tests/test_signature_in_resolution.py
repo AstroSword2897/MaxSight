@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 from pathlib import Path
 
@@ -9,14 +10,19 @@ import pytest
 
 serialization = pytest.importorskip("cryptography.hazmat.primitives.serialization")
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
-
 from ml.infra.artifact_signing import sign_artifact  # noqa: E402
 from ml.runtime.stage_a.messages import HAZARD_UNAVAILABLE_MESSAGE  # noqa: E402
 from ml.runtime.stage_a.model_handle import ResolutionState, resolve_model_handle  # noqa: E402
-from ml.runtime.stage_a.signature_contract import load_policy, verify_artifact_signature  # noqa: E402
+from ml.runtime.stage_a.signature_contract import (  # noqa: E402
+    load_policy,
+    verify_artifact_signature,
+)
 from ml.runtime.stage_a.types import CameraFrame, HazardResult  # noqa: E402
 
-MANIFEST = {"all_passed": True, "cells": []}
+
+def _certified(path: Path) -> dict:
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return {"all_passed": True, "artifact_hash": digest, "cells": [{"status": "passed"}]}
 
 
 def _ok_probe(frame: CameraFrame, artifact_path: Path) -> HazardResult:
@@ -40,7 +46,7 @@ def signer(tmp_path: Path):
     policy = replace(load_policy(), public_keys_dir=keys_dir, unsigned_allowed=())
 
     def sign(path: Path) -> None:
-        sign_artifact(path, MANIFEST, private_key_path=key_file, policy=policy)
+        sign_artifact(path, _certified(path), release_number=1, private_key_path=key_file, policy=policy)
 
     return sign, (lambda p: verify_artifact_signature(p, policy=policy))
 

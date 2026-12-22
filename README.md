@@ -133,14 +133,13 @@ Track **TB subgraph boundaries (L1–L9), AWS seam mapping, and gold vs medallio
 | TB / AWS concern | Repo location |
 |------------------|----------------|
 | Role + STS guard | `ml/infra/sagemaker_utils.py`, `infra/iam/sagemaker_execution_role.json` |
-| Training job + DLC | `SMConfig`, `build_estimator` |
+| Training job + container image | `SMConfig`, `build_estimator`, `infra/sagemaker/Dockerfile`, `MAXSIGHT_SM_IMAGE` |
 | VPC train / infer | `SM_SUBNET_IDS`, `SM_SECURITY_GROUP_IDS` → `build_estimator` / `deploy_model` |
 | Volume KMS | `SM_VOLUME_KMS_KEY_ID` → `build_estimator` |
 | S3 layout + encryption + lifecycle | [`infra/README.md`](infra/README.md), `infra/s3/bucket_lifecycle_example.json` |
 | Input channels | `build_data_channels` — align S3 URIs with gold YAML + ops uploads |
 | CW metric regex | `TRAINING_METRIC_DEFINITIONS` ↔ `ml/training/train_loop.py` log strings |
 | CW alarm examples | `infra/cloudwatch/README.md` |
-| Debugger (optional) | `_optional_debugger_hook` in `build_estimator` |
 | Model package group | `MAXSIGHT_MODEL_PACKAGE_GROUP` → `ModelRegistry` → `PendingManualApproval` |
 | Deploy registry gate | `sagemaker_deploy.py` (`--skip-registry-check` **forbidden** when `MAXSIGHT_ENV=production`) |
 | Endpoint / batch / processing | `deploy_model`, `sagemaker_deploy.py`, `sagemaker_processing_submit.py` |
@@ -1690,7 +1689,7 @@ This section merges **what to do next operationally** with the **engineering bac
 | **Training** | Wire **temporal losses** into **train_maxsight** + GradNorm | **Done** | **`ScalarMSELoss`**, **`--temporal-supervision`**, **`flicker`** on model outputs; GradNorm **`OUTPUT_KEY_MAP`** updated. |
 | **Testing** | Contract tests for **T=8 (or adaptive T) data**, label integrity, **therapy + safety gates** under video input | Planned | Extend `tests/test_video_*`, `tests/test_frames_data_validation.py`, runtime safety tests. |
 | **Retrieval** | Optional **decoder conditioning** on retrieval memory in `SceneDescriptionHead` (still advisory) | Planned | Must preserve non-blocking and non-safety authority. |
-| **SageMaker** | Training: `scripts/ops/sagemaker_train.py` (channels, `source_dir`, CloudWatch **metric_definitions**, optional Debugger); Processing: `scripts/ops/sagemaker_processing_submit.py` + `ml/pipeline/sagemaker_entrypoint.py` | **Done** | Set bucket/role; gold index upload unchanged. |
+| **SageMaker** | Training: `scripts/ops/sagemaker_train.py` (channels, container image, CloudWatch **metric_definitions**); Processing: `scripts/ops/sagemaker_processing_submit.py` + `ml/pipeline/sagemaker_entrypoint.py` | **Done** | Set bucket/role; gold index upload unchanged. |
 | **Export** | **CoreML + advisory bundle** (model + manifest of what RAG may attach) for app store review clarity | Planned | Keep tensor path independent of retrieval. |
 | **Tracking** | **Appearance-assisted** association beyond IoU for crowded scenes | Planned | Research; may feed therapy temporal signals. |
 | **Product** | **Pilot / beta** per **docs/productization/05_pilot_validation_protocol.md** | Planned | Gates in **02_safety_first_release_gates.md** stay mandatory. |
@@ -1721,8 +1720,8 @@ This section merges **what to do next operationally** with the **engineering bac
 
 ### Prerequisites
 
-- **Python**: 3.12+
-- **PyTorch**: 2.5.0+ (with MPS support for Apple Silicon)
+- **Python**: 3.15, or 3.13 for the Core ML export. See [`docs/ops/python-3.15.md`](docs/ops/python-3.15.md) for what has been tested.
+- **PyTorch**: 2.15 (with MPS support for Apple Silicon)
 - **Hardware**: 
   - **Local Development**: Apple Silicon M1+ (MPS) or CPU
   - **Training**: Cloud GPU (CUDA) required for models >10k parameters
@@ -1736,12 +1735,11 @@ git clone <repository-url>
 cd 2026-Prototype
 
 # Create virtual environment
-python3.12 -m venv venv
+python3.15 -m venv venv
 source venv/bin/activate
 
 # Install dependencies
-pip install --upgrade pip
-pip install -r requirements.txt
+pip install --require-hashes -r requirements-lock/cpu.txt
 
 # Verify installation
 python -c "import torch; print(f'PyTorch {torch.__version__}, MPS: {torch.backends.mps.is_available()}')"
@@ -1761,6 +1759,7 @@ python -c "import torch; print(f'PyTorch {torch.__version__}, MPS: {torch.backen
   - `MAXSIGHT_S3_BUCKET` (training artefacts + checkpoints + medallion layers)
   - `MAXSIGHT_S3_PREFIX` (defaults to `maxsight`)
   - `SAGEMAKER_ROLE_ARN` (required for real job submission; can be omitted for `--dry-run`)
+  - `MAXSIGHT_SM_IMAGE` (address of the image built from `infra/sagemaker/Dockerfile`; required for real jobs)
 - **Safety check**: `ml/infra/sagemaker_utils.py` rejects wrong-account role ARNs by default. Set `MAXSIGHT_SKIP_ROLE_ASSERT=1` only for intentional cross-account use.
 - **Dry runs**:
   - Training: `python scripts/ops/sagemaker_train.py --bucket "$MAXSIGHT_S3_BUCKET" --role "$SAGEMAKER_ROLE_ARN" --dry-run`
@@ -2417,7 +2416,8 @@ This index lists **every source and documentation file** under the main code tre
 - **`LICENSE`** — Project license terms (see file for full text).
 - **`requirements.txt`** — Python dependencies for development and training.
 - **`requirements-production.txt`** — Narrower dependency set for deployment or minimal installs.
-- **`environment.yml`** — Conda-style environment specification (optional).
+- **`environment.yml`** — Conda environment on Python 3.15 (optional). `environment-export.yml` is the Python 3.13 one for the Core ML export.
+- **`requirements-lock/`** — Exact versions with hashes. Rebuild with `scripts/infra/update_locks.sh`.
 - **`pyproject.toml`** — Project metadata, tooling, and packaging configuration.
 - **`pyrightconfig.json`** — Pyright / static analysis settings for the repo.
 

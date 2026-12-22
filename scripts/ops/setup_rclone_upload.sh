@@ -3,7 +3,7 @@
 
 set -e
 
-PROJECT_DIR="/Users/nani/2026-Prototype"
+PROJECT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 DRIVE_FOLDER="MaxSight"
 
 echo "=========================================="
@@ -132,8 +132,10 @@ case $choice in
         echo ""
         read -p "Upload datasets? (y/n): " upload_ds
         read -p "Upload checkpoints? (y/n): " upload_ckpt
-        UPLOAD_DATASETS=[ "$upload_ds" = "y" ]
-        UPLOAD_CHECKPOINTS=[ "$upload_ckpt" = "y" ]
+        UPLOAD_DATASETS=false
+        UPLOAD_CHECKPOINTS=false
+        if [ "$upload_ds" = "y" ]; then UPLOAD_DATASETS=true; fi
+        if [ "$upload_ckpt" = "y" ]; then UPLOAD_CHECKPOINTS=true; fi
         ;;
     *)
         echo "Invalid choice"

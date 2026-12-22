@@ -2,14 +2,9 @@
 
 import sys
 import time
-import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-
-# Mock Flask before importing web_simulator (needed for PipelineLatencyTracker)
-sys.modules["flask"] = unittest.mock.MagicMock()
-sys.modules["flask_cors"] = unittest.mock.MagicMock()
 
 from ml.utils.alert_cooldown import AlertCooldownFilter
 from ml.utils.priority_filter import PriorityBudgetFilter

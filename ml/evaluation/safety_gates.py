@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +14,7 @@ from ml.runtime_constants import (
     FALSE_SAFE_RATE_MAX,
     HAZARD_RECALL_MIN,
     check_safety_gate_report,
+    is_rate,
 )
 
 SCHEMA_VERSION = "1.0.0"
@@ -43,19 +44,15 @@ class GateThresholds:
 
 
 def load_gate_thresholds(path: Path | None = None) -> GateThresholds:
+    """Read the gate thresholds. A missing file or an invalid value is an error, never a default."""
     cfg_path = path or DEFAULT_GATES_YAML
-    data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
-    t = (data or {}).get("thresholds", {})
-    return GateThresholds(
-        hazard_recall_min=float(t.get("hazard_recall_min", HAZARD_RECALL_MIN)),
-        false_safe_rate_max=float(t.get("false_safe_rate_max", FALSE_SAFE_RATE_MAX)),
-        direction_correctness_min=float(
-            t.get("direction_correctness_min", DIRECTION_CORRECTNESS_MIN)
-        ),
-        distance_zone_accuracy_min=float(
-            t.get("distance_zone_accuracy_min", DISTANCE_ZONE_ACCURACY_MIN)
-        ),
-    )
+    data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    thresholds = data.get("thresholds") or {}
+    names = [f.name for f in fields(GateThresholds)]
+    invalid = [name for name in names if not is_rate(thresholds.get(name))]
+    if invalid:
+        raise ValueError(f"{cfg_path.name}: thresholds must be numbers from 0 to 1: {invalid}")
+    return GateThresholds(**{name: float(thresholds[name]) for name in names})
 
 
 def _summary_from_cells(cells: list[dict[str, Any]]) -> dict[str, int]:
@@ -100,7 +97,7 @@ def evaluate_condition_platform_cell(
         metrics = metrics or {}
     else:
         metrics = metrics or {}
-        ok, failed = check_safety_gate_report(metrics)
+        ok, failed = check_safety_gate_report(metrics, **asdict(load_gate_thresholds()))
         status = STATUS_PASSED if ok else STATUS_FAILED
         gates_failed = failed
     return {

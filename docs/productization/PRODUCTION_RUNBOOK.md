@@ -45,11 +45,16 @@ python scripts/product/run.py export --checkpoint checkpoints/amd/best_model.pt 
 - All mandatory gates in `docs/productization/02_safety_first_release_gates.md` must pass.
 - Run `python scripts/product/run.py validate` and review any safety-gate report.
 - No release without safety owner sign-off.
-- **Sign the certified artifact:** `MAXSIGHT_SIGNING_KEY_FILE=<mounted secret> python scripts/product/run.py certify --platform torch_ref --sign --artifact <model.pt>`
+- **Sign the certified artifact:** `MAXSIGHT_SIGNING_KEY_FILE=<mounted secret> python scripts/product/run.py certify --platform torch_ref --sign --release-number <N> --artifact <model.pt>`
   writes `<model.pt>.sig.json` next to the artifact (Ed25519, contract `docs/contracts/schemas/artifact_signature.json`,
   policy `configs/security/artifact_signing.yaml`). Only all-pass certifications are signed. Ship the `.sig.json` with
   the model: devices refuse unsigned or modified artifacts, and refuse everything until public keys are provisioned
-  (`ml/runtime/stage_a/keys/README.md`).
+  (`ml/runtime/stage_a/keys/README.md`). A valid signature shows the model was authorized, not that it is safe.
+- **Release number:** a whole number that goes up with every signed model. Devices remember the highest release that
+  loaded and refuse a lower one.
+- **Roll back** by signing a permission for one exact older model, and ship `<model.pt>.rollback.json` next to it:
+  `python -c "from ml.infra.artifact_signing import sign_rollback; sign_rollback('<model.pt>', artifact_sha256='<digest>', replaces_release=<N>, reason='<why>')"`.
+  It works only while `<N>` is the highest accepted release, so a later release cancels it.
 - **Export and deploy load strictly:** `run.py export --checkpoint` and the deploy scripts refuse a missing or
   mismatched checkpoint; omitting `--checkpoint` exports an explicitly untrained model.
 

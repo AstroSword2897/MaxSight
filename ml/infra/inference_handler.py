@@ -38,6 +38,9 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+# The checkpoint inside model.tar.gz. ml/training/sagemaker_entry.py writes it under this name.
+PACKAGED_CHECKPOINT_NAME = "best.pt"
+
 
 # ── Output contract ────────────────────────────────────────────────────────────
 
@@ -116,7 +119,7 @@ def model_fn(model_dir: str) -> dict[str, Any]:
     from ml.training.checkpoint_io import load_model_weights
 
     # An endpoint must never serve random weights: a missing or mismatched best.pt fails the load.
-    ckpt_path = Path(model_dir) / "best.pt"
+    ckpt_path = Path(model_dir) / PACKAGED_CHECKPOINT_NAME
     try:
         load_model_weights(model, ckpt_path)
     except Exception as exc:

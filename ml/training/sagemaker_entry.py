@@ -34,6 +34,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from ml.infra.experiment_tracker import RunTracker  # noqa: E402
+from ml.infra.inference_handler import PACKAGED_CHECKPOINT_NAME  # noqa: E402
 from ml.infra.mlflow_sink import sink_from_config  # noqa: E402
 from ml.training.run_config import (  # noqa: E402
     _UNSET,
@@ -228,6 +229,18 @@ def _preflight_security_check() -> None:
         raise SystemExit(3) from exc
 
 
+def package_model(checkpoint: Path, dest_dir: Path) -> None:
+    """Copy the best checkpoint into the model package under the name the endpoint loads."""
+    dest = dest_dir / PACKAGED_CHECKPOINT_NAME
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if checkpoint == dest:
+        return
+    shutil.copy2(checkpoint, dest)
+    sidecar = Path(f"{checkpoint}.provenance.json")
+    if sidecar.exists():
+        shutil.copy2(sidecar, f"{dest}.provenance.json")
+
+
 def run(args: argparse.Namespace) -> None:
     _preflight_security_check()
     cli_overrides = cli_overrides_from_namespace(args, _OVERRIDE_MAP)
@@ -308,13 +321,7 @@ def run(args: argparse.Namespace) -> None:
             if best_path:
                 best_ckpt = Path(best_path)
         if best_ckpt.exists():
-            dest = model_dir() / best_ckpt.name
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if best_ckpt != dest:
-                shutil.copy2(best_ckpt, dest)
-                sidecar = best_ckpt.with_suffix(best_ckpt.suffix + ".provenance.json")
-                if sidecar.exists():
-                    shutil.copy2(sidecar, dest.with_suffix(dest.suffix + ".provenance.json"))
+            package_model(best_ckpt, model_dir())
 
         meta = {
             "run_id": resolved.run_id,

@@ -27,6 +27,7 @@ python scripts/ops/sagemaker_train.py --bucket my-bucket --role ... --dry-run
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
 import time
@@ -55,6 +56,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--use-spot", action="store_true", help="Use spot instances (cheaper)")
 
     # Data
+    parser.add_argument("--train-s3", default="", help="S3 prefix: training images and annotations")
+    parser.add_argument("--val-s3", default="", help="S3 prefix: validation images and annotations")
     parser.add_argument("--medallion-root", type=Path, default=default_medallion_root(REPO))
     parser.add_argument(
         "--upload-silver",
@@ -68,7 +71,7 @@ def parse_args() -> argparse.Namespace:
         "--config",
         required=True,
         help="Path to tier YAML (e.g. ml/training/configs/t5_temporal.yaml); "
-        "the file is shipped via source_dir and read inside the container",
+        "must be in the container image, which holds a copy of the repository",
     )
     parser.add_argument(
         "--epochs",
@@ -99,12 +102,6 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Disable CloudWatch metric_definitions (regex on training logs)",
     )
-    parser.add_argument(
-        "--debugger",
-        action="store_true",
-        help="Enable SageMaker Debugger hook (loss/weights collections) if SDK supports it",
-    )
-
     return parser.parse_args()
 
 
@@ -120,7 +117,8 @@ def main() -> int:
 
     role = args.role or os.environ.get("SAGEMAKER_ROLE_ARN", "")
 
-    cfg = SMConfig(
+    cfg = dataclasses.replace(
+        SMConfig.from_env(),
         bucket=bucket,
         prefix=args.prefix,
         region=args.region,
@@ -156,8 +154,8 @@ def main() -> int:
         rel_config = config_path.relative_to(REPO)
     except ValueError:
         print(
-            f"Error: --config {config_path} must live inside the repo "
-            "({REPO}) so it ships in source_dir.",
+            f"Error: --config {config_path} must be inside the repository ({REPO}): the container "
+            "only holds files from there.",
             file=sys.stderr,
         )
         return 1
@@ -194,14 +192,11 @@ def main() -> int:
 
     if args.dry_run:
         print("\n[dry-run] Would submit SageMaker training job:")
-        job_config["source_dir"] = str(REPO)
+        job_config["train_s3"] = args.train_s3
+        job_config["val_s3"] = args.val_s3
         job_config["metric_definitions"] = "default" if not args.no_metrics else "disabled"
-        job_config["debugger"] = bool(args.debugger)
-        if cfg.subnets and cfg.security_group_ids:
-            job_config["vpc"] = {
-                "subnets": list(cfg.subnets),
-                "security_group_ids": list(cfg.security_group_ids),
-            }
+        if cfg.network:
+            job_config["vpc"] = cfg.network
         if cfg.volume_kms_key_id:
             job_config["volume_kms_key"] = cfg.volume_kms_key_id
         print(json.dumps(job_config, indent=2))
@@ -214,22 +209,26 @@ def main() -> int:
         )
         return 1
 
-    # Build data channels.
-    channels = build_data_channels(cfg, gold_index_s3_uri=gold_s3) if gold_s3 else {}
+    for flag, value in (("--train-s3", args.train_s3), ("--val-s3", args.val_s3)):
+        if not value:
+            print(f"Error: {flag} is required to submit a training job", file=sys.stderr)
+            return 1
 
-    # Build and submit estimator.
+    channels = build_data_channels(
+        cfg,
+        train_s3_uri=args.train_s3,
+        val_s3_uri=args.val_s3,
+        gold_index_s3_uri=gold_s3 or None,
+    )
     estimator = build_estimator(
         cfg,
-        entry_point="ml/training/sagemaker_entry.py",
         hyperparameters=hyperparameters,
         use_spot=args.use_spot,
-        source_dir=str(REPO),
         emit_cloudwatch_metrics=not args.no_metrics,
-        enable_debugger=args.debugger,
     )
 
     print(f"\nSubmitting training job: {job_name}")
-    estimator.fit(channels or None, job_name=job_name, wait=False, logs="None")
+    estimator.fit(channels, job_name=job_name, wait=False, logs="None")
     print(f"Job submitted: {job_name}")
     print(
         f"Monitor at: https://{args.region}.console.aws.amazon.com/sagemaker/home#/jobs/{job_name}"

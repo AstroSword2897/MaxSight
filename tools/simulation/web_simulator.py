@@ -52,13 +52,14 @@ from .config import config
 from .exceptions import (
     ImageTooLargeError,
     InvalidImageError,
+    MaxSightSimulatorError,
     RateLimitError,
     SessionNotFoundError,
     ValidationError,
 )
 
 RateLimitExceededError = RateLimitError
-from ml.middleware.error_sanitizer import log_error, sanitize_error
+from ml.middleware.error_sanitizer import error_context, log_error, sanitize_error
 from ml.middleware.security_headers import add_security_headers
 from ml.utils.alert_cooldown import AlertCooldownFilter
 from ml.utils.priority_filter import PriorityBudgetFilter
@@ -1745,11 +1746,13 @@ def require_session() -> MaxSightSession:
 
     # Multi-user mode: session ID is required.
     if not session_id:
-        raise ValueError("Session ID required. Send X-Session-ID header or session_id in JSON.")
+        raise SessionNotFoundError(
+            "Session ID required. Send X-Session-ID header or session_id in JSON."
+        )
 
     session = registry.get_session(session_id)
     if not session:
-        raise ValueError(f"Session {session_id} not found. Initialize session first with /api/init")
+        raise SessionNotFoundError("Session not found. Initialize session first with /api/init")
 
     return session
 
@@ -2592,6 +2595,21 @@ def index():
     )
 
 
+def _client_error(error: MaxSightSimulatorError, status: int = 400):
+    """Answer a request we rejected. Only the simulator's own errors, whose messages are written
+    for the caller, are passed on; anything else is answered as an unexpected failure."""
+    if not isinstance(error, MaxSightSimulatorError):
+        return _server_error(error)
+    return jsonify({"error": str(error)}), status
+
+
+def _server_error(error: Exception, **extra: Any):
+    """Answer an unexpected failure: the details go to the log, the caller gets a reference id."""
+    with error_context():
+        log_error(error, context={"endpoint": request.path, "method": request.method})
+        return jsonify({**sanitize_error(error), **extra}), 500
+
+
 @app.route("/api/init", methods=["POST"])
 def api_init():
     """Initialize/create a new session with user settings."""
@@ -2648,12 +2666,12 @@ def api_init():
             }
         )
     except ValidationError as e:
-        return jsonify({"error": str(e)}), 400
+        return _client_error(e)
     except RateLimitExceededError as e:
-        return jsonify({"error": str(e)}), 429
+        return _client_error(e, 429)
     except Exception as e:
         api_logger.error(f"Error in api_init: {e}", exc_info=True)
-        return jsonify({"error": str(e)}), 500
+        return _server_error(e)
 
 
 @app.route("/api/process", methods=["POST"])
@@ -2667,8 +2685,8 @@ def api_process():
         # Get session (creates default if single-user mode)
         try:
             session = require_session()
-        except ValueError as e:
-            return jsonify({"error": str(e)}), 400
+        except SessionNotFoundError as e:
+            return _client_error(e)
 
         # Apply per-session rate limiting.
         session_rate_limiter.check_rate_limit(session.session_id, client_ip)
@@ -2691,7 +2709,7 @@ def api_process():
                     max_payload_mb=float(getattr(config, "max_frames_payload_mb", 40)),
                 )
             except (ValidationError, InvalidImageError, ImageTooLargeError) as e:
-                return jsonify({"error": str(e)}), 400
+                return _client_error(e)
 
             frames = validated_frames["frames"]
             frames_mode = True
@@ -2717,7 +2735,8 @@ def api_process():
             try:
                 image_bytes = image_file.read()
             except Exception as e:
-                return jsonify({"error": f"Failed to read image file: {str(e)}"}), 400
+                logger.warning("Failed to read image file: %s", e)
+                return jsonify({"error": "Failed to read image file"}), 400
 
             # Ensure we have actual bytes.
             if not image_bytes:
@@ -2740,7 +2759,7 @@ def api_process():
             try:
                 image = validate_image_file(image_bytes)
             except InvalidImageError as e:
-                return jsonify({"error": str(e)}), 400
+                return _client_error(e)
             # Convert to RGB if necessary.
             if image.mode != "RGB":
                 rgb_image = Image.new("RGB", image.size, (255, 255, 255))
@@ -2757,7 +2776,7 @@ def api_process():
             try:
                 image = validate_image_data(image_data)
             except InvalidImageError as e:
-                return jsonify({"error": str(e)}), 400
+                return _client_error(e)
             # Convert to RGB if necessary.
             if image.mode != "RGB":
                 rgb_image = Image.new("RGB", image.size, (255, 255, 255))
@@ -2826,16 +2845,14 @@ def api_process():
                 "queue_dropped_haptic": session.haptic_queue.get_dropped_count(),
             }
         except ValidationError as e:
-            return jsonify({"error": str(e)}), 400
+            return _client_error(e)
         except RateLimitExceededError as e:
-            return jsonify({"error": str(e)}), 429
+            return _client_error(e, 429)
         except Exception as e:
             api_logger.error(
                 f"Error processing frame in session {session.session_id}: {e}", exc_info=True
             )
-            return jsonify(
-                {"error": f"Error processing image: {str(e)}", "error_type": type(e).__name__}
-            ), 500
+            return _server_error(e)
 
         # Overlay image is already in result from process_frame. If overlay_image is None, fallback to original image.
         if not result.get("overlay_image"):
@@ -2864,9 +2881,7 @@ def api_process():
 
     except Exception as e:
         logger.error(f"Unexpected error in api_process: {e}", exc_info=True)
-        return jsonify(
-            {"error": f"Unexpected error: {str(e)}", "error_type": type(e).__name__}
-        ), 500
+        return _server_error(e)
 
 
 @app.route("/api/scenarios", methods=["GET"])
@@ -2934,8 +2949,8 @@ def api_stats():
     try:
         session = require_session()
         return jsonify(session.stats)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+    except SessionNotFoundError as e:
+        return _client_error(e)
 
 
 @app.route("/api/session/start", methods=["POST"])
@@ -2947,8 +2962,8 @@ def api_session_start():
             session.session_active = True
             session.session_manager.start_session()
         return jsonify({"status": "session_started", "session_id": session.session_id})
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+    except SessionNotFoundError as e:
+        return _client_error(e)
 
 
 @app.route("/api/session/stop", methods=["POST"])
@@ -2966,8 +2981,8 @@ def api_session_stop():
                 "summary": session_summary,
             }
         )
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+    except SessionNotFoundError as e:
+        return _client_error(e)
 
 
 @app.route("/api/session/status", methods=["GET"])
@@ -2987,8 +3002,8 @@ def api_session_status():
                 "aborted": session._aborted,
             }
         )
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+    except SessionNotFoundError as e:
+        return _client_error(e)
 
 
 @app.route("/api/session/abort", methods=["POST"])
@@ -3005,11 +3020,11 @@ def api_session_abort():
                 "message": "All outputs stopped, queues flushed",
             }
         )
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+    except SessionNotFoundError as e:
+        return _client_error(e)
     except Exception as e:
         logger.error(f"Error aborting session: {e}", exc_info=True)
-        return jsonify({"error": f"Error aborting session: {str(e)}"}), 500
+        return _server_error(e)
 
 
 @app.route("/api/mode", methods=["POST"])
@@ -3033,8 +3048,8 @@ def api_set_mode():
         return jsonify(
             {"status": "mode_updated", "session_id": session.session_id, "output_mode": mode_str}
         )
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+    except SessionNotFoundError as e:
+        return _client_error(e)
 
 
 @app.route("/api/health", methods=["GET"])
@@ -3083,7 +3098,7 @@ def api_health():
 
     except Exception as e:
         api_logger.error(f"Health check error: {e}", exc_info=True)
-        return jsonify({"status": "error", "error": str(e), "timestamp": time.time()}), 500
+        return _server_error(e, status="error", timestamp=time.time())
 
 
 @app.route("/api/dev/sprint-self-tests", methods=["GET"])
@@ -3098,7 +3113,7 @@ def api_dev_sprint_self_tests():
         return jsonify(run_sprint_self_tests())
     except Exception as e:
         api_logger.error(f"sprint-self-tests: {e}", exc_info=True)
-        return jsonify({"ok": False, "error": str(e)}), 500
+        return _server_error(e, ok=False)
 
 
 @app.route("/api/dev/validate-manifest", methods=["POST"])
@@ -3117,7 +3132,7 @@ def api_dev_validate_manifest():
         return jsonify(run_manifest_json_check(raw))
     except Exception as e:
         api_logger.error(f"validate-manifest: {e}", exc_info=True)
-        return jsonify({"ok": False, "error": str(e)}), 500
+        return _server_error(e, ok=False)
 
 
 @app.route("/api/sample", methods=["POST", "GET"])
@@ -3150,8 +3165,8 @@ def api_sample():
         # POST: Process a sample image. Get session.
         try:
             session = require_session()
-        except ValueError as e:
-            return jsonify({"error": str(e)}), 400
+        except SessionNotFoundError as e:
+            return _client_error(e)
 
         # Get parameters.
         if request.is_json:
@@ -3197,9 +3212,8 @@ def api_sample():
             if image.mode != "RGB":
                 image = image.convert("RGB")
         except Exception as e:
-            return jsonify(
-                {"error": f"Failed to load sample image: {str(e)}", "image_path": str(image_path)}
-            ), 400
+            logger.warning("Failed to load sample image %s: %s", image_path, e)
+            return jsonify({"error": "Failed to load sample image"}), 400
 
         # Process frame.
         try:
@@ -3228,12 +3242,7 @@ def api_sample():
             api_logger.error(
                 f"Error processing sample image in session {session.session_id}: {e}", exc_info=True
             )
-            return jsonify(
-                {
-                    "error": f"Error processing sample image: {str(e)}",
-                    "error_type": type(e).__name__,
-                }
-            ), 500
+            return _server_error(e)
 
         # Ensure overlay image exists.
         if not result.get("overlay_image"):
@@ -3258,16 +3267,14 @@ def api_sample():
 
     except Exception as e:
         api_logger.error(f"Sample endpoint error: {e}", exc_info=True)
-        return jsonify(
-            {"error": f"Error in sample endpoint: {str(e)}", "error_type": type(e).__name__}
-        ), 500
+        return _server_error(e)
 
 
 @app.route("/api/metrics", methods=["GET"])
 def api_metrics():
     """Metrics endpoint. Returns system metrics including performance, usage, and error rates."""
     try:
-        metrics_data = metrics.get_metrics()
+        metrics_data = metrics.get_summary()
 
         # Add session-level metrics.
         with registry.lock:
@@ -3294,7 +3301,7 @@ def api_metrics():
 
     except Exception as e:
         api_logger.error(f"Metrics error: {e}", exc_info=True)
-        return jsonify({"error": str(e), "timestamp": time.time()}), 500
+        return _server_error(e, timestamp=time.time())
 
 
 # Global error handlers for consistent error responses.
@@ -3327,12 +3334,7 @@ def not_found(error):
 @app.errorhandler(500)
 def internal_error(error):
     """Handle 500 Internal Server errors."""
-    # Log detailed error server-side.
-    log_error(error, {"endpoint": request.path, "method": request.method})
-    # Return sanitized error to client.
-    error_response = sanitize_error(error, debug=config.debug)
-    error_response["status_code"] = 500
-    return jsonify(error_response), 500
+    return _server_error(getattr(error, "original_exception", None) or error, status_code=500)
 
 
 @app.errorhandler(RateLimitExceededError)

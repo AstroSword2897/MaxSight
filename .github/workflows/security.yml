@@ -1,0 +1,150 @@
+# Security checks: workflow lint, secret scan, dependency audit, CodeQL.
+# Also runs weekly, because new vulnerabilities appear without any change to this repository.
+
+name: Security
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop, "feature/**"]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  workflow-lint:
+    name: Workflow lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        # actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python CI
+        uses: ./.github/actions/setup-python-ci
+        with:
+          python-version: "3.15"
+          profile: security
+
+      - name: actionlint (syntax, expressions, shellcheck on run blocks)
+        env:
+          VERSION: "1.7.12"
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/actionlint.tar.gz \
+            "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/actionlint_${VERSION}_linux_amd64.tar.gz"
+          echo "${SHA256}  /tmp/actionlint.tar.gz" | sha256sum --check --strict
+          mkdir -p /tmp/actionlint && tar -xzf /tmp/actionlint.tar.gz -C /tmp/actionlint
+          /tmp/actionlint/actionlint -color
+
+      - name: zizmor (workflow security)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: zizmor --min-severity medium .github
+
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout full history
+        # actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: gitleaks (every commit)
+        env:
+          VERSION: "8.30.1"
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "${SHA256}  /tmp/gitleaks.tar.gz" | sha256sum --check --strict
+          mkdir -p /tmp/gitleaks && tar -xzf /tmp/gitleaks.tar.gz -C /tmp/gitleaks
+          # Redact: this log is public.
+          /tmp/gitleaks/gitleaks git --no-banner --redact=100 --verbose .
+
+  dependency-audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        # actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python CI
+        uses: ./.github/actions/setup-python-ci
+        with:
+          python-version: "3.15"
+          profile: security
+
+      - name: Lock files match requirements.txt
+        run: |
+          set -euo pipefail
+          scripts/infra/update_locks.sh
+          git diff --exit-code -- requirements-lock \
+            || { echo "::error title=Stale lock files::run scripts/infra/update_locks.sh and commit the result"; exit 1; }
+
+      - name: Audit every locked version (Python 3.13 and 3.15)
+        # PyPI has no +cpu or +cu132 builds, so look those up under the plain version.
+        run: |
+          set -euo pipefail
+          grep -hoE '^[a-z0-9._-]+==[^ ;]+' requirements-lock/*.txt \
+            | sed -E 's/\+(cpu|cu132)$//' | sort -u > /tmp/audit.txt
+          pip-audit --disable-pip --no-deps -r /tmp/audit.txt
+
+  codeql:
+    # Alerts go to the Security tab, visible only to people with write access.
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, actions]
+    steps:
+      - name: Checkout
+        # actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        # github/codeql-action@v4.39.7
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+
+      - name: Analyze
+        # github/codeql-action@v4.39.7
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+        with:
+          category: /language:${{ matrix.language }}

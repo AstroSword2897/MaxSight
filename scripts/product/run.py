@@ -207,10 +207,13 @@ def cmd_certify(args) -> int:
     if artifact is None or not artifact.is_file():
         print("certify: --artifact required to sign", file=sys.stderr)
         return 1
+    if args.release_number is None:
+        print("certify: --release-number required to sign", file=sys.stderr)
+        return 1
     try:
         # <artifact>.sig.json is written next to the artifact: that is where devices look for it.
-        sig = sign_artifact(artifact, manifest)
-    except (ManifestNotAllPassedError, SigningKeyError) as exc:
+        sig = sign_artifact(artifact, manifest, release_number=args.release_number)
+    except (ManifestNotAllPassedError, SigningKeyError, ValueError) as exc:
         print(f"certify: {exc}", file=sys.stderr)
         return 1
     print(f"certify: signed {sig}")
@@ -302,6 +305,9 @@ def main():
     p_cert.add_argument("--hazard-gt", action="store_true", help="Deprecated: requires --ground-truth-manifest")
     p_cert.add_argument("--tools-missing", action="store_true")
     p_cert.add_argument("--sign", action="store_true", help="Sign only when all_passed")
+    p_cert.add_argument(
+        "--release-number", type=int, help="Required with --sign; higher than every release before it"
+    )
 
     # smoke
     p_smoke = sub.add_parser("smoke", help="Short training + inference sanity")

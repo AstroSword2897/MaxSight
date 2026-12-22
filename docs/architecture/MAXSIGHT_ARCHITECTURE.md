@@ -294,7 +294,7 @@ Secrets are marked **secret**. Never commit them, and in AWS use Secrets Manager
 | `DEBUG`, `DEBUG_LEVEL` | `0`, `off` | `ml/middleware/error_sanitizer.py` | error detail in responses (keep off in prod) |
 | `HTTPS` | – | `ml/middleware/security_headers.py` | HSTS headers |
 | `IMAGE_DIR` | required | `scripts/ops/find_annotation_images.py` | image root |
-| Simulator: `FLASK_ENV`, `MAXSIGHT_PORT`, `MAXSIGHT_STRICT_PORT`, `MAXSIGHT_CHECKPOINT_PATH`, `MAXSIGHT_CORS_ORIGINS`, `MAXSIGHT_BEHIND_PROXY`, `MAXSIGHT_ENABLE_HAPTICS_STUB`, `MAXSIGHT_ALLOW_LEGACY_PICKLE` | various | `tools/simulation/*` | development harness only |
+| Simulator: `FLASK_ENV`, `MAXSIGHT_HOST` (default 127.0.0.1; any other address turns debug off), `MAXSIGHT_PORT`, `MAXSIGHT_STRICT_PORT`, `MAXSIGHT_CHECKPOINT_PATH`, `MAXSIGHT_CORS_ORIGINS`, `MAXSIGHT_BEHIND_PROXY`, `MAXSIGHT_ENABLE_HAPTICS_STUB`, `MAXSIGHT_ALLOW_LEGACY_PICKLE` | various | `tools/simulation/*` | development harness only |
 
 ## 8. Inputs: command-line entry points
 
@@ -435,7 +435,7 @@ near-duplicate check.
 ### 12.3 Model artifact signing (instance contract + YAML policy)
 
 - **Contract:** `docs/contracts/schemas/artifact_signature.json`. Each artifact `model.pt` ships
-  `model.pt.sig.json` containing `schema_version`, `artifact_name`, `artifact_sha256`,
+  `model.pt.sig.json` containing `schema_version`, `artifact_name`, `artifact_sha256`, `release_number`,
   `algorithm: ed25519`, `key_id` (16 hex of SHA-256 of the raw public key), `signed_at`,
   `certification` (the all-pass manifest) and `signature` (base64, 64 bytes). The signature covers the
   canonical JSON of all other fields, so editing any of them invalidates it.
@@ -502,7 +502,7 @@ near-duplicate check.
 
 ## 15. AWS preparation checklist
 
-1. **Environment:** Python 3.11 with `requirements.txt`. It includes `faiss-cpu` and `cryptography`;
+1. **Environment:** Python 3.15 with `requirements-lock/cpu.txt`. It includes `faiss-cpu` and `cryptography`;
    on macOS hosts `tests/conftest.py` applies the OpenMP guard.
 2. **Run the full suite** on an instance with enough disk (≥ 10 GB free): `pytest -q`. The last clean
    local baseline before this revision was 1301 passed, 5 skipped, 12 xfailed, 0 failed.

@@ -556,7 +556,7 @@ Every component uses the contract: **Purpose · Inputs · Outputs · Owns · Doe
 
 | Area | Choice |
 |---|---|
-| Language | Python 3.10 (CI) |
+| Language | Python 3.15; 3.13 for the Core ML export |
 | ML | torch ≥2.9.1, torchvision, torchaudio |
 | Encoding / ANN | sentence-transformers; optional faiss |
 | Cache | optional redis |

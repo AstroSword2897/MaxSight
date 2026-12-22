@@ -38,4 +38,20 @@ every artifact is refused: devices fail closed until keys are provisioned.
    remains valid.
 2. Switch the build to sign with the `next` private key.
 3. After the overlap, promote: rename `next.ed25519.pub` to `current.ed25519.pub` in a later release.
-4. Compromised-key revocation requires an app update (app-store latency is an accepted bound).
+
+## Compromised key
+
+Revocation needs an app update. Phones that have not updated still trust the old key; app-store latency is an
+accepted bound. In that update:
+
+1. Add the key id to `device.revoked_key_ids` in `configs/security/artifact_signing.yaml`. It overrides the
+   trust window.
+2. Remove the public key file and ship a new one.
+3. Raise `device.minimum_release_number` above every release the key signed.
+4. Re-sign the bundled last-known-good model with the other key.
+
+## Release state
+
+The highest accepted release is saved after a model has loaded. It survives restarts and upgrades. If it is
+missing, `minimum_release_number` still applies. If it is damaged, only the bundled model may load. On iPhone it
+belongs in the Keychain; whether it survives a reinstall must be tested on a device.

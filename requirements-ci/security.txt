@@ -1,0 +1,4 @@
+# Security workflow tools. Pinned: a new release can add rules and fail an unrelated change.
+uv==0.14.0
+pip-audit==2.10.1
+zizmor==1.33.1

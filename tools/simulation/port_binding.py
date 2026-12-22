@@ -11,8 +11,7 @@ def port_is_available(host: str, port: int) -> bool:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
-        bind_host = "" if host in ("0.0.0.0", "") else host
-        s.bind((bind_host, port))
+        s.bind((host, port))
         return True
     except OSError:
         return False
@@ -45,8 +44,7 @@ def resolve_listen_port(
             return p, True
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    bind_host = "" if host in ("0.0.0.0", "") else host
-    s.bind((bind_host, 0))
+    s.bind((host, 0))
     ephemeral = s.getsockname()[1]
     s.close()
     return ephemeral, True

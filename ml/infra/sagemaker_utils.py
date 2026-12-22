@@ -22,7 +22,6 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -41,16 +40,17 @@ TRAINING_METRIC_DEFINITIONS = [
     {"Name": "val:f1", "Regex": r"F1: ([0-9.eE+-]+)"},
 ] + list(cloudwatch_health_metric_definitions())
 
-# Default container images (AWS-managed PyTorch DLC).
-# Update the patch version when AWS releases new ones.
-PYTORCH_DLC = {
-    "us-east-1": "763104351884.dkr.ecr.us-east-1.amazonaws.com/pytorch-training:2.1.0-gpu-py310-cu121-ubuntu20.04-sagemaker",
-    "us-west-2": "763104351884.dkr.ecr.us-west-2.amazonaws.com/pytorch-training:2.1.0-gpu-py310-cu121-ubuntu20.04-sagemaker",
-    "eu-west-1": "763104351884.dkr.ecr.eu-west-1.amazonaws.com/pytorch-training:2.1.0-gpu-py310-cu121-ubuntu20.04-sagemaker",
-}
-PYTORCH_INFERENCE_DLC = {
-    "us-east-1": "763104351884.dkr.ecr.us-east-1.amazonaws.com/pytorch-inference:2.1.0-gpu-py310-cu121-ubuntu20.04-sagemaker",
-    "us-west-2": "763104351884.dkr.ecr.us-west-2.amazonaws.com/pytorch-inference:2.1.0-gpu-py310-cu121-ubuntu20.04-sagemaker",
+# AWS has no Python 3.15 image, so every job runs the image built from infra/sagemaker/Dockerfile.
+IMAGE_ENV = "MAXSIGHT_SM_IMAGE"
+
+# Where SageMaker mounts things in a training container. Set per training job, not in the image:
+# Processing jobs use other paths, and ml/pipeline/sagemaker_config.py lets these variables win.
+TRAINING_PATHS = {
+    "SM_MODEL_DIR": "/opt/ml/model",
+    "SM_OUTPUT_DATA_DIR": "/opt/ml/output/data",
+    "SM_CHANNEL_TRAIN": "/opt/ml/input/data/train",
+    "SM_CHANNEL_VAL": "/opt/ml/input/data/val",
+    "SM_CHANNEL_GOLD": "/opt/ml/input/data/gold",
 }
 
 
@@ -109,12 +109,30 @@ class SMConfig:
         return f"s3://{self.bucket}/{self.prefix}/checkpoints"
 
     @property
-    def training_image(self) -> str:
-        return PYTORCH_DLC.get(self.region, PYTORCH_DLC["us-east-1"])
+    def container_image(self) -> str:
+        """Address of our container image; there is no default to fall back to."""
+        image = os.environ.get(IMAGE_ENV, "").strip()
+        if not image:
+            raise RuntimeError(
+                f"{IMAGE_ENV} is not set. Build infra/sagemaker/Dockerfile, push it to ECR and set "
+                "this to the image address, preferably with its digest (repository@sha256:...)."
+            )
+        return image
 
     @property
-    def inference_image(self) -> str:
-        return PYTORCH_INFERENCE_DLC.get(self.region, PYTORCH_INFERENCE_DLC["us-east-1"])
+    def network(self) -> dict[str, list[str]]:
+        """Private-network settings, or an empty dict when none are configured."""
+        if bool(self.subnets) != bool(self.security_group_ids):
+            raise RuntimeError(
+                "SM_SUBNET_IDS and SM_SECURITY_GROUP_IDS must both be set, or neither. "
+                "Refusing to run outside the private network."
+            )
+        if not self.subnets:
+            return {}
+        return {
+            "subnets": list(self.subnets),
+            "security_group_ids": list(self.security_group_ids),
+        }
 
 
 # ── Session / role ────────────────────────────────────────────────────────────
@@ -190,104 +208,65 @@ def get_execution_role(role_arn: str = "") -> str:
 # ── Training job config builder ───────────────────────────────────────────────
 
 
-def _default_source_dir() -> str:
-    # ml/infra/sagemaker_utils.py -> repo root
-    return str(Path(__file__).resolve().parents[2])
-
-
-def _optional_debugger_hook(enable: bool):
-    if not enable:
-        return None
-    try:
-        from sagemaker.debugger import CollectionConfig, DebuggerHookConfig  # type: ignore
-
-        return DebuggerHookConfig(
-            collection_configs=[
-                CollectionConfig(name="losses", parameters={"save_interval": "10"}),
-                CollectionConfig(name="weights", parameters={"save_interval": "500"}),
-            ]
-        )
-    except Exception as e:
-        logger.warning("SageMaker Debugger not configured (%s); continuing without debugger.", e)
-        return None
+def _training_environment(hyperparameters: dict[str, Any]) -> dict[str, str]:
+    """SageMaker's mount paths plus one SM_HP_* variable per setting, read by sagemaker_entry.py."""
+    settings = {
+        f"SM_HP_{key.upper().replace('-', '_')}": str(value)
+        for key, value in hyperparameters.items()
+        if key != "config"
+    }
+    return {**TRAINING_PATHS, **settings}
 
 
 def build_estimator(
     cfg: SMConfig,
-    entry_point: str = "ml/training/sagemaker_entry.py",
-    hyperparameters: dict[str, Any] | None = None,
+    hyperparameters: dict[str, Any],
     *,
-    source_dir: str | None = None,
-    dependencies: list[str] | None = None,
     use_spot: bool = False,
     metric_definitions: list[dict[str, str]] | None = None,
     emit_cloudwatch_metrics: bool = True,
-    enable_debugger: bool = False,
 ):
-    """Build a SageMaker PyTorch Estimator from SMConfig.
+    """Build a training job that runs the code baked into our container image.
 
-    Pass ``source_dir`` as the repository root so ``entry_point`` (e.g. ``ml/training/sagemaker_entry.py``)
-    resolves inside the uploaded tarball. Defaults to this repo root.
+    ``hyperparameters["config"]`` is the tier YAML path inside the repository. The rest are explicit
+    overrides of it.
     """
-    from sagemaker.pytorch import PyTorch  # type: ignore
+    from sagemaker.estimator import Estimator  # type: ignore
 
-    session = get_session(cfg.region)
-    role = get_execution_role(cfg.role_arn)
+    config = hyperparameters.get("config")
+    if not config:
+        raise ValueError('hyperparameters["config"] is required: the tier YAML path')
 
-    spot_kwargs: dict[str, Any] = {}
+    if metric_definitions is None and emit_cloudwatch_metrics:
+        metric_definitions = TRAINING_METRIC_DEFINITIONS
+
+    optional: dict[str, Any] = dict(cfg.network)
     if use_spot:
-        spot_kwargs = {
-            "use_spot_instances": True,
-            "max_wait": cfg.max_run_hours * 3600,
-        }
+        optional["use_spot_instances"] = True
+        optional["max_wait"] = cfg.max_run_hours * 3600
+    if metric_definitions:
+        optional["metric_definitions"] = metric_definitions
+    if cfg.volume_kms_key_id:
+        optional["volume_kms_key"] = cfg.volume_kms_key_id
 
-    dbg = _optional_debugger_hook(enable_debugger)
-    extra_estimator_kwargs: dict[str, Any] = {}
-    if dbg is not None:
-        extra_estimator_kwargs["debugger_hook_config"] = dbg
-
-    if metric_definitions is not None:
-        metrics: list[dict[str, str]] | None = metric_definitions
-    elif emit_cloudwatch_metrics:
-        metrics = TRAINING_METRIC_DEFINITIONS
-    else:
-        metrics = None
-
-    pytorch_kwargs: dict[str, Any] = dict(
-        entry_point=entry_point,
-        source_dir=source_dir or _default_source_dir(),
-        role=role,
+    return Estimator(
+        image_uri=cfg.container_image,
+        role=get_execution_role(cfg.role_arn),
+        container_entry_point=["python", "-m", "ml.training.sagemaker_entry"],
+        container_arguments=["--config", str(config)],
+        environment=_training_environment(hyperparameters),
+        hyperparameters=hyperparameters,
         instance_type=cfg.instance_type_train,
         instance_count=cfg.instance_count,
         volume_size=cfg.volume_size_gb,
-        framework_version="2.1",
-        py_version="py310",
         output_path=cfg.output_path,
         checkpoint_s3_uri=cfg.checkpoint_s3_path,
-        hyperparameters=hyperparameters or {},
-        sagemaker_session=session,
+        sagemaker_session=get_session(cfg.region),
         max_run=cfg.max_run_hours * 3600,
         tags=cfg.tags,
-        dependencies=dependencies or [],
-        **spot_kwargs,
-        **extra_estimator_kwargs,
+        debugger_hook_config=False,  # needs AWS's own framework images
+        **optional,
     )
-    if metrics:
-        pytorch_kwargs["metric_definitions"] = metrics
-
-    if cfg.subnets and cfg.security_group_ids:
-        pytorch_kwargs["subnets"] = list(cfg.subnets)
-        pytorch_kwargs["security_group_ids"] = list(cfg.security_group_ids)
-    elif cfg.subnets or cfg.security_group_ids:
-        logger.warning(
-            "SM_SUBNET_IDS and SM_SECURITY_GROUP_IDS must both be set for VPC training; ignoring partial VPC config."
-        )
-
-    if cfg.volume_kms_key_id:
-        pytorch_kwargs["volume_kms_key"] = cfg.volume_kms_key_id
-
-    estimator = PyTorch(**pytorch_kwargs)
-    return estimator
 
 
 def build_data_channels(
@@ -313,46 +292,40 @@ def build_data_channels(
 # ── Endpoint helpers ──────────────────────────────────────────────────────────
 
 
+def build_model(cfg: SMConfig, model_data_s3: str, *, model_server_workers: int = 1):
+    """A servable model: our container image plus a trained model.tar.gz."""
+    from sagemaker.model import Model  # type: ignore
+
+    network = cfg.network
+    vpc_config = (
+        {"Subnets": network["subnets"], "SecurityGroupIds": network["security_group_ids"]}
+        if network
+        else None
+    )
+    return Model(
+        image_uri=cfg.container_image,
+        model_data=model_data_s3,
+        role=get_execution_role(cfg.role_arn),
+        sagemaker_session=get_session(cfg.region),
+        env={"MAXSIGHT_SERVER_WORKERS": str(model_server_workers)},
+        vpc_config=vpc_config,
+    )
+
+
 def deploy_model(
     cfg: SMConfig,
     model_data_s3: str,
     endpoint_name: str = "maxsight-inference",
     *,
-    model_server_workers: int = 2,
-):
+    model_server_workers: int = 1,
+) -> None:
     """Deploy a trained model to a real-time SageMaker endpoint."""
-    from sagemaker.pytorch import PyTorchModel  # type: ignore
-
-    session = get_session(cfg.region)
-    role = get_execution_role(cfg.role_arn)
-
-    model = PyTorchModel(
-        model_data=model_data_s3,
-        role=role,
-        framework_version="2.1",
-        py_version="py310",
-        entry_point="ml/infra/inference_handler.py",
-        sagemaker_session=session,
-        model_server_workers=model_server_workers,
-    )
-    deploy_kwargs: dict[str, Any] = dict(
+    build_model(cfg, model_data_s3, model_server_workers=model_server_workers).deploy(
         initial_instance_count=1,
         instance_type=cfg.instance_type_infer,
         endpoint_name=endpoint_name,
     )
-    if cfg.subnets and cfg.security_group_ids:
-        deploy_kwargs["vpc_config_override"] = {
-            "Subnets": list(cfg.subnets),
-            "SecurityGroupIds": list(cfg.security_group_ids),
-        }
-    elif cfg.subnets or cfg.security_group_ids:
-        logger.warning(
-            "SM_SUBNET_IDS and SM_SECURITY_GROUP_IDS must both be set for VPC inference; deploying without vpc_config_override."
-        )
-
-    predictor = model.deploy(**deploy_kwargs)
     logger.info("Endpoint live: %s", endpoint_name)
-    return predictor
 
 
 def get_latest_training_job_output(job_name: str, cfg: SMConfig) -> str:

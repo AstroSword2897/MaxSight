@@ -2,8 +2,43 @@
 
 End-to-end steps to prove training, registry, deploy, invoke, and CloudWatch metrics in a **single AWS account**. Requires CLI credentials, `SAGEMAKER_ROLE_ARN`, and `MAXSIGHT_S3_BUCKET` set.
 
+## 0. One-time account setup
+
+Do these once per account and region. None of them starts a paid job.
+
+| Step | What to create | Notes |
+|---|---|---|
+| 1 | Two private S3 buckets: data and artifacts | Block public access, versioning on. Apply `infra/iam/s3_bucket_policy.json` |
+| 2 | A KMS key for training volumes | Key policy from `infra/iam/kms_training_volume_policy.json` |
+| 3 | An ECR repository for the MaxSight image | Scan on push on. Its name replaces `{{ECR_REPOSITORY}}` |
+| 4 | The SageMaker execution role | Trust and inline policy from `infra/iam/sagemaker_execution_role.json`. It needs the ECR read and log permissions there, or the job cannot pull the image |
+| 5 | A service quota increase for the training instance | Quotas for most GPU training instances start at 0. Request "&lt;instance type&gt; for training job usage" in Service Quotas, and one for spot if you use it |
+| 6 | A budget with an alarm | The spending limit you approve for Checkpoint 7 |
+
+Then build and push the image, and point the launchers at it:
+
+```bash
+aws ecr get-login-password --region "$AWS_DEFAULT_REGION" \
+  | docker login --username AWS --password-stdin "$ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com"
+docker build -f infra/sagemaker/Dockerfile -t maxsight:cu132 .
+docker tag maxsight:cu132 "$ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/$ECR_REPOSITORY:cu132"
+docker push "$ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/$ECR_REPOSITORY:cu132"
+export MAXSIGHT_SM_IMAGE="$ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/$ECR_REPOSITORY:cu132"
+python scripts/infra/pre_sagemaker_gate.py
+```
+
+**GPU driver (open).** `torch` 2.15 on Python 3.15 is built for CUDA 13.2 only. The host's NVIDIA driver comes
+with the instance, not the image. If the instance's driver is older than CUDA 13.2, the image needs NVIDIA's
+CUDA compatibility libraries enabled at start-up, as in AWS's
+[container compatibility guide](https://docs.aws.amazon.com/sagemaker/latest/dg/container-nvidia-compliance.html).
+The image does not include them yet. The first GPU job is the 5-minute smoke job in Checkpoint 7; it reports the
+driver version, `torch.version.cuda` and `torch.cuda.is_available()`.
+
 ## 1. Preconditions
 
+- **No paid GPU job yet.** First finish the open checks in [python-3.15.md](python-3.15.md).
+- **Container image:** build `infra/sagemaker/Dockerfile`, push it to ECR and set `MAXSIGHT_SM_IMAGE` to its
+  address. The code runs from the image, so rebuild it after a code change.
 - Complete **[pre_integration_checklist.md](pre_integration_checklist.md)** (ordered IAM, S3, registry, optional VPC).
 - Apply IAM stubs under `infra/iam/` (placeholders replaced). See **[../../infra/README.md](../../infra/README.md)**.
 - Bucket: versioning on, lifecycle optional, encryption chosen (SSE-S3 or SSE-KMS).
@@ -45,6 +80,8 @@ python scripts/ops/sagemaker_train.py \
   --bucket "$MAXSIGHT_S3_BUCKET" \
   --role "$SAGEMAKER_ROLE_ARN" \
   --config ml/training/configs/t0_baseline.yaml \
+  --train-s3 "s3://$MAXSIGHT_S3_BUCKET/data/train/" \
+  --val-s3 "s3://$MAXSIGHT_S3_BUCKET/data/val/" \
   --epochs 1
 ```
 

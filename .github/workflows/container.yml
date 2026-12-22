@@ -1,0 +1,58 @@
+# Build the SageMaker container for CPU, then test it: no-network smoke test and the full suite.
+# Proves Linux and the container. It does not test a GPU, a CUDA driver or SageMaker itself.
+
+name: Container
+
+on:
+  pull_request:
+    paths:
+      - 'infra/sagemaker/**'
+      - 'requirements-lock/**'
+      - 'ml/**'
+      - 'app/**'
+      - 'scripts/infra/make_smoke_model.py'
+      - 'scripts/infra/smoke_test_*'
+      - '.dockerignore'
+      - '.github/workflows/container.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cpu-image:
+    name: CPU image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        # actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Free disk
+        uses: ./.github/actions/free-disk
+
+      - name: Build
+        run: docker build -f infra/sagemaker/Dockerfile --build-arg BACKEND=cpu -t maxsight:cpu .
+
+      - name: Smoke test without network
+        run: scripts/infra/smoke_test_container.sh maxsight:cpu
+
+      - name: Full test suite inside the container
+        # The image holds no tests, so mount the repository. One test needs git.
+        run: |
+          docker run --rm -v "$PWD:/repo" -w /repo -e PYTHONPATH=/repo -e HF_HUB_OFFLINE=0 maxsight:cpu \
+            bash -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends git >/dev/null \
+              && git config --global --add safe.directory /repo \
+              && python -m pytest tests/ -q -rs --tb=short --maxfail=10 -m "not benchmark"'

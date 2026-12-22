@@ -244,6 +244,8 @@ class ModelRegistry:
         # the SageMaker ARN being present for the registry gate to work correctly.
         import boto3  # type: ignore[import-not-found]  # optional AWS dep stubs missing in CI venv
 
+        from ml.infra.sagemaker_utils import SMConfig
+
         sm = boto3.client("sagemaker", region_name=getattr(self._sm_cfg, "region", "us-east-1"))
         sm.create_model_package(
             ModelPackageGroupName=self._sm_group,
@@ -251,7 +253,7 @@ class ModelRegistry:
             InferenceSpecification={
                 "Containers": [
                     {
-                        "Image": getattr(self._sm_cfg, "inference_image", ""),
+                        "Image": (self._sm_cfg or SMConfig(bucket="")).container_image,
                         "ModelDataUrl": model_data_s3,
                     }
                 ],

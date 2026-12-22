@@ -10,7 +10,7 @@ exclude = [
     # Stage A isolation surface is owned by ci.yml stage-a-contracts, not the Tier-1 type gate.
     "ml/runtime/stage_a",
 ]
-pythonVersion = "3.10"
+pythonVersion = "3.13"
 pythonPlatform = "Darwin"
 reportMissingImports = "warning"
 reportMissingTypeStubs = false
@@ -30,7 +30,7 @@ python_classes = ["Test*"]
 python_functions = ["test_*"]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py313"
 line-length = 100
 src = ["ml", "app", "scripts", "tests"]
 # Tier 3: research / Colab scripts — excluded from default ruff runs.
@@ -43,7 +43,8 @@ exclude = [
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "UP", "B", "SIM"]
-ignore = ["E501"]
+# UP042: turning (str, Enum) into StrEnum changes what str() returns.
+ignore = ["E501", "UP042"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S101"]
@@ -53,7 +54,7 @@ ignore = ["E501"]
 # Tier 2 (moderate): tools/, scripts/infra — run separately when needed
 # Tier 3 (ignored): scripts/research_archive/
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.13"
 warn_return_any = true
 warn_unused_ignores = true
 ignore_missing_imports = true
@@ -70,6 +71,20 @@ source = ["ml", "app"]
 omit = ["tests/*", "scripts/research_archive/*"]
 
 [tool.coverage.report]
-fail_under = 0
+# Measured at 52.77% in December 2026. Raise it as coverage grows; CI refuses a lower value.
+fail_under = 52
 show_missing = true
+
+# Coverage rules checked by scripts/infra/check_coverage.py. Each safety-critical file needs 90%
+# on its own; new or changed lines need 80%. The alert files join this list with PR B.
+[tool.maxsight.coverage]
+safety_critical = [
+    "ml/infra/artifact_signing.py",
+    "ml/evaluation/safety_gates.py",
+    "ml/middleware/error_sanitizer.py",
+    "ml/runtime_constants.py",
+    "ml/runtime/stage_a/*.py",
+]
+safety_critical_minimum = 90
+changed_minimum = 80
 

@@ -15,6 +15,7 @@ import zipfile
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlparse
 
 from ml.datasets.acquisition.fetch import BUDGET_REASON, download_resumable, file_hash
 from ml.datasets.label_map import LabelMap
@@ -44,15 +45,17 @@ def fetch_annotations(dest: Path, split: str = "train2017", url: str = ANNOTATIO
 
 def licence_id_from_url(url: str) -> str:
     """Short licence id from a COCO licence URL, e.g. .../licenses/by-nc-sa/2.0/ -> CC-BY-NC-SA-2.0."""
-    parts = [part for part in url.split("/") if part]
-    if "creativecommons.org" in url and "licenses" in parts:
+    address = urlparse(url)
+    host = (address.hostname or "").removeprefix("www.")
+    parts = [part for part in address.path.split("/") if part]
+    if host == "creativecommons.org" and "licenses" in parts:
         code_and_version = parts[parts.index("licenses") + 1 : parts.index("licenses") + 3]
         if len(code_and_version) == 2:
             return f"CC-{code_and_version[0].upper()}-{code_and_version[1]}"
         return ""  # truncated URL: leave empty so validation flags the record
-    if "flickr.com/commons" in url:
+    if host == "flickr.com" and parts[:1] == ["commons"]:
         return "flickr-no-known-copyright-restrictions"
-    if "usa.gov/copyright" in url:
+    if host == "usa.gov" and parts and parts[0].startswith("copyright"):
         return "us-government-work"
     return ""
 
